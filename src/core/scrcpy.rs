@@ -1,0 +1,527 @@
+use std::path::PathBuf;
+use std::process::Stdio;
+use tokio::process::Command as TokioCommand;
+
+/// Build scrcpy command-line arguments from configuration.
+pub fn build_scrcpy_args(
+    config: &super::config::Config,
+    device_serial: Option<&str>,
+) -> Vec<String> {
+    let mut args: Vec<String> = Vec::new();
+
+    if let Some(serial) = device_serial {
+        args.push("-s".to_string());
+        args.push(serial.to_string());
+    }
+
+    // Video source: display or camera
+    if config.video_source == super::config::VideoSource::Camera {
+        args.push("--video-source=camera".to_string());
+
+        // Camera facing direction (used as fallback / filter)
+        let facing = match config.camera_facing {
+            super::config::CameraFacing::Front => "front",
+            super::config::CameraFacing::Back => "back",
+            super::config::CameraFacing::External => "external",
+        };
+        args.push("--camera-facing".to_string());
+        args.push(facing.to_string());
+
+        // Specific camera id overrides facing
+        if !config.camera_id.is_empty() {
+            args.push("--camera-id".to_string());
+            args.push(config.camera_id.clone());
+        }
+
+        args.push("--camera-fps".to_string());
+        args.push(format!("{}", config.effective_fps()));
+    } else {
+        args.push("--max-fps".to_string());
+        args.push(format!("{}", config.effective_fps()));
+        if config.screen_off {
+            args.push("--turn-screen-off".to_string());
+        }
+    }
+
+    let max_size = config.effective_width().max(config.effective_height());
+    args.push("--max-size".to_string());
+    args.push(format!("{max_size}"));
+    args.push("--video-bit-rate".to_string());
+    args.push(format!("{}M", config.bitrate));
+
+    args.push("--v4l2-sink".to_string());
+    args.push(config.v4l2_device.clone());
+    args.push("--no-audio".to_string());
+
+    if config.video_source == super::config::VideoSource::Display {
+        args.push("--no-video-playback".to_string());
+    }
+
+    if let Some((x, y, w, h)) = config.crop {
+        args.push("--crop".to_string());
+        args.push(format!("{x}:{y}:{w}:{h}"));
+    }
+
+    args
+}
+
+/// Resolve the scrcpy binary path from a custom path or PATH search.
+pub fn find_scrcpy(custom_path: &str) -> Option<PathBuf> {
+    if !custom_path.is_empty() {
+        let p = PathBuf::from(custom_path);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    if let Ok(output) = std::process::Command::new("which").arg("scrcpy").output() {
+        if output.status.success() {
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if !path.is_empty() {
+                return Some(PathBuf::from(path));
+            }
+        }
+    }
+    None
+}
+
+/// Launch scrcpy as a child process for the given config and device.
+pub fn launch_scrcpy(
+    scrcpy_path: &PathBuf,
+    args: Vec<String>,
+) -> std::io::Result<tokio::process::Child> {
+    let mut cmd = TokioCommand::new(scrcpy_path);
+    cmd.args(&args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn()
+}
+
+/// Lens / camera type classification based on FOV and description.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LensType {
+    /// Front-facing (selfie) camera
+    Front,
+    /// Standard wide rear camera (~55-80° FOV) — the "main" camera
+    Wide,
+    /// Ultra-wide rear camera (~90-130° FOV)
+    UltraWide,
+    /// Telephoto / zoom rear camera (<55° FOV)
+    Telephoto,
+    /// External USB camera
+    External,
+    /// Unknown or unclassifiable
+    Other(String),
+}
+
+impl LensType {
+    pub fn display_name(&self) -> &str {
+        match self {
+            LensType::Front => "Front",
+            LensType::Wide => "Wide",
+            LensType::UltraWide => "Ultra-Wide",
+            LensType::Telephoto => "Telephoto",
+            LensType::External => "External",
+            LensType::Other(s) => s.as_str(),
+        }
+    }
+
+    pub fn icon(&self) -> &str {
+        match self {
+            LensType::Front => "🤳",
+            LensType::Wide => "📷",
+            LensType::UltraWide => "🌅",
+            LensType::Telephoto => "🔭",
+            LensType::External => "📹",
+            LensType::Other(_) => "📷",
+        }
+    }
+}
+
+impl std::fmt::Display for LensType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.display_name())
+    }
+}
+
+/// Detailed info for a single device camera.
+#[derive(Debug, Clone)]
+pub struct CameraInfo {
+    /// Camera ID string (e.g. "0", "1", "2")
+    pub id: String,
+    /// Short facing: "front", "back", "external"
+    pub facing: String,
+    /// Classified lens type
+    pub lens: LensType,
+    /// Human-readable display name (e.g. "Back Camera (Telephoto 3x)")
+    pub display_name: String,
+    /// Field of view in degrees (if reported), e.g. 120.0
+    pub fov_degrees: Option<f64>,
+    /// Capture resolution reported (e.g. "1920x1080")
+    pub resolution: Option<String>,
+    /// Whether this camera supports zoom
+    pub supports_zoom: bool,
+}
+
+impl CameraInfo {
+    /// Label shown in the camera picker dropdown
+    pub fn picker_label(&self) -> String {
+        let mut label = format!("{} {}", self.lens.icon(), self.display_name);
+        if let Some(res) = &self.resolution {
+            label.push_str(&format!(" — {res}"));
+        }
+        if let Some(fov) = self.fov_degrees {
+            label.push_str(&format!(" ({:.0}°)", fov));
+        }
+        if self.supports_zoom {
+            label.push_str(" 🔍");
+        }
+        label
+    }
+}
+
+/// Classify camera lens type from description string and FOV.
+fn classify_camera(description: &str, facing: &str, fov: Option<f64>) -> LensType {
+    let lower = description.to_lowercase();
+
+    // Front-facing trumps everything
+    if facing == "front" || lower.contains("front") {
+        return LensType::Front;
+    }
+    if facing == "external" || lower.contains("external") {
+        return LensType::External;
+    }
+
+    // Check for telephoto keywords in description
+    let is_tele = lower.contains("tele")
+        || lower.contains("zoom")
+        || lower.contains("periscope")
+        || lower.contains("long");
+
+    // Check for ultrawide keywords
+    let is_ultra = lower.contains("ultra")
+        || lower.contains("wide")
+        || lower.contains("fisheye")
+        || lower.contains("macro");  // sometimes grouped with UW
+
+    // FOV-based classification for back cameras
+    if let Some(fov) = fov {
+        if fov >= 90.0 {
+            return LensType::UltraWide;
+        }
+        if fov < 55.0 || is_tele {
+            return LensType::Telephoto;
+        }
+    }
+
+    // Keyword fallback when no FOV
+    if is_tele {
+        LensType::Telephoto
+    } else if is_ultra {
+        LensType::UltraWide
+    } else {
+        LensType::Wide
+    }
+}
+
+/// Build a display name from description fields.
+fn build_display_name(facing: &str, lens: &LensType, description: &str) -> String {
+    let facing_cap = match facing {
+        "front" => "Front",
+        "back" => "Back",
+        "external" => "External",
+        _ => "Unknown",
+    };
+
+    // Try to extract any extra qualifiers from the description
+    let lower = description.to_lowercase();
+    let qualifier = if lower.contains("ultrawide") || lower.contains("ultra-wide") {
+        "Ultra-Wide"
+    } else if lower.contains("telephoto") || lower.contains("tele") || lower.contains("zoom") {
+        "Telephoto"
+    } else if lower.contains("wide") && !lower.contains("ultra") {
+        "Wide"
+    } else if lower.contains("macro") {
+        "Macro"
+    } else if lower.contains("depth") {
+        "Depth"
+    } else if lower.contains("ir") || lower.contains("infrared") {
+        "IR"
+    } else if lower.contains("mono") || lower.contains("monochrome") {
+        "Monochrome"
+    } else {
+        lens.display_name()
+    };
+    
+    format!("{facing_cap} Camera ({qualifier})")
+}
+
+/// List all cameras via `scrcpy --list-cameras -s <serial>`.
+pub fn list_cameras(serial: Option<&str>) -> Vec<CameraInfo> {
+    let mut cmd = std::process::Command::new("scrcpy");
+    cmd.arg("--list-cameras");
+    if let Some(s) = serial {
+        cmd.args(["-s", s]);
+    }
+
+    match cmd.output() {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).to_string()
+                + &String::from_utf8_lossy(&output.stderr);
+            parse_camera_list(&text)
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Parse scrcpy --list-cameras output.
+///
+/// Typical scrcpy v3 output format:
+///   Camera 0: back camera, FOV 62.0°, 1920x1080
+///   Camera 1: front camera, FOV 78.0°, 1280x720
+///   Camera 2: back camera, FOV 120.0°, 1920x1080
+///   Camera 3: back camera, FOV 23.0°, 4000x3000
+///
+/// Some devices also report (from Android Camera2 API):
+///   Camera 0: back (wide) camera, FOV 62.0°, 50MP, zoom: 0.5x-2.0x
+fn parse_camera_list(text: &str) -> Vec<CameraInfo> {
+    let mut cameras = Vec::new();
+
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("WARN")
+            || trimmed.starts_with("ERROR")
+            || trimmed.starts_with("scrcpy")
+        {
+            continue;
+        }
+
+        // "Camera 0: back camera, FOV 62.0°, 1920x1080"
+        // "Camera 1: front camera, FOV 78.0°"
+        let (id, rest): (String, String) = if let Some(colon_pos) = trimmed.find(':') {
+            let id_part = trimmed[..colon_pos].trim();
+            let rest = trimmed[colon_pos + 1..].trim().to_string();
+            let id = if let Some(num) = id_part.strip_prefix("Camera ") {
+                num.trim().to_string()
+            } else {
+                id_part.to_string()
+            };
+            (id, rest)
+        } else {
+            continue;
+        };
+
+        // Parse facing: look for front/back/external at start of description
+        let lower = rest.to_lowercase();
+        let facing = if lower.starts_with("front") {
+            "front".to_string()
+        } else if lower.starts_with("back") {
+            "back".to_string()
+        } else if lower.starts_with("external") {
+            "external".to_string()
+        } else {
+            "back".to_string() // default
+        };
+
+        // Parse FOV: "FOV 62.0°" or "FOV 120.0°"
+        let fov_degrees = extract_fov(&rest);
+
+        // Parse resolution: "1920x1080" pattern
+        let resolution = extract_resolution(&rest);
+
+        // Parse zoom support: "zoom: 0.5x-2.0x" or "zoom 1x-3x"
+        let supports_zoom = rest.to_lowercase().contains("zoom");
+
+        let lens = classify_camera(&rest, &facing, fov_degrees);
+        let display_name = build_display_name(&facing, &lens, &rest);
+
+        cameras.push(CameraInfo {
+            id,
+            facing,
+            lens,
+            display_name,
+            fov_degrees,
+            resolution,
+            supports_zoom,
+        });
+    }
+
+    cameras
+}
+
+/// Extract FOV value from camera description string.
+fn extract_fov(text: &str) -> Option<f64> {
+    // Match "FOV 62.0°" or "FOV  78.0 °" or "FOV: 120.0°"
+    let lower = text.to_lowercase();
+    if let Some(fov_pos) = lower.find("fov") {
+        let after = &text[fov_pos + 3..];
+        // Find the number
+        let num_str: String = after
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit() && *c != '-' && *c != '.')
+            .take_while(|c| c.is_ascii_digit() || *c == '.')
+            .collect();
+        if let Ok(v) = num_str.parse::<f64>() {
+            if v > 0.0 && v < 360.0 {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Extract resolution like "1920x1080" from camera description.
+fn extract_resolution(text: &str) -> Option<String> {
+    // Look for WxH pattern
+    for word in text.split(|c: char| !c.is_ascii_digit() && c != 'x' && c != ' ') {
+        let w: Vec<&str> = word.split('x').collect();
+        if w.len() == 2 {
+            if let (Ok(width), Ok(height)) = (w[0].trim().parse::<u32>(), w[1].trim().parse::<u32>())
+            {
+                if width >= 320 && height >= 240 && width <= 16000 && height <= 16000 {
+                    return Some(format!("{width}x{height}"));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// List supported capture sizes per camera via `scrcpy --list-camera-sizes -s <serial>`.
+/// Returns a map of camera_id → vec of (width, height) capture sizes.
+pub fn list_camera_sizes(
+    serial: Option<&str>,
+) -> std::collections::HashMap<String, Vec<(u32, u32)>> {
+    let mut cmd = std::process::Command::new("scrcpy");
+    cmd.arg("--list-camera-sizes");
+    if let Some(s) = serial {
+        cmd.args(["-s", s]);
+    }
+
+    let mut result = std::collections::HashMap::new();
+    match cmd.output() {
+        Ok(output) => {
+            let text = String::from_utf8_lossy(&output.stdout).to_string()
+                + &String::from_utf8_lossy(&output.stderr);
+            // Typical output:
+            // Camera 0: 1920x1080, 1280x720, 640x480
+            // Camera 1: 1280x720, 640x480
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with("WARN") || trimmed.starts_with("ERROR")
+                {
+                    continue;
+                }
+                if let Some(colon_pos) = trimmed.find(':') {
+                    let id_part = &trimmed[..colon_pos].trim();
+                    let sizes_part = &trimmed[colon_pos + 1..].trim();
+                    let id = if let Some(num) = id_part.strip_prefix("Camera ") {
+                        num.trim().to_string()
+                    } else {
+                        continue;
+                    };
+                    let sizes: Vec<(u32, u32)> = sizes_part
+                        .split(',')
+                        .filter_map(|s| {
+                            let parts: Vec<&str> = s.trim().split('x').collect();
+                            if parts.len() == 2 {
+                                if let (Ok(w), Ok(h)) =
+                                    (parts[0].parse::<u32>(), parts[1].parse::<u32>())
+                                {
+                                    return Some((w, h));
+                                }
+                            }
+                            None
+                        })
+                        .collect();
+                    if !sizes.is_empty() {
+                        result.insert(id, sizes);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_basic_cameras() {
+        let text = r#"
+Camera 0: back camera, FOV 62.0°, 1920x1080
+Camera 1: front camera, FOV 78.0°, 1280x720
+Camera 2: back camera, FOV 120.0°, 1920x1080
+Camera 3: back camera, FOV 23.0°, 4000x3000
+"#;
+        let cams = parse_camera_list(text);
+        assert_eq!(cams.len(), 4);
+
+        assert_eq!(cams[0].id, "0");
+        assert_eq!(cams[0].facing, "back");
+        assert!(matches!(cams[0].lens, LensType::Wide));
+        assert_eq!(cams[0].fov_degrees, Some(62.0));
+        assert_eq!(cams[0].resolution, Some("1920x1080".to_string()));
+
+        assert_eq!(cams[1].id, "1");
+        assert!(matches!(cams[1].lens, LensType::Front));
+
+        assert_eq!(cams[2].id, "2");
+        assert!(matches!(cams[2].lens, LensType::UltraWide));
+        assert_eq!(cams[2].fov_degrees, Some(120.0));
+
+        assert_eq!(cams[3].id, "3");
+        assert!(matches!(cams[3].lens, LensType::Telephoto));
+        assert_eq!(cams[3].fov_degrees, Some(23.0));
+    }
+
+    #[test]
+    fn test_parse_telephoto_keyword() {
+        let text = "Camera 2: back (telephoto) camera, FOV 19.0°, 1080x1920";
+        let cams = parse_camera_list(text);
+        assert_eq!(cams.len(), 1);
+        assert!(matches!(cams[0].lens, LensType::Telephoto));
+        assert_eq!(cams[0].fov_degrees, Some(19.0));
+    }
+
+    #[test]
+    fn test_extract_fov() {
+        assert_eq!(extract_fov("back camera, FOV 62.0°"), Some(62.0));
+        assert_eq!(extract_fov("FOV 120.0°"), Some(120.0));
+        assert_eq!(extract_fov("no fov here"), None);
+    }
+
+    #[test]
+    fn test_extract_resolution() {
+        assert_eq!(extract_resolution("1920x1080, FOV 62°"), Some("1920x1080".to_string()));
+        assert_eq!(extract_resolution("FOV 62°"), None);
+    }
+
+    #[test]
+    fn test_classify_camera() {
+        assert!(matches!(classify_camera("back camera", "back", Some(62.0)), LensType::Wide));
+        assert!(matches!(classify_camera("back camera", "back", Some(120.0)), LensType::UltraWide));
+        assert!(matches!(classify_camera("back camera", "back", Some(23.0)), LensType::Telephoto));
+        assert!(matches!(classify_camera("front camera", "front", None), LensType::Front));
+        assert!(matches!(classify_camera("ultrawide camera", "back", None), LensType::UltraWide));
+        assert!(matches!(classify_camera("telephoto camera", "back", None), LensType::Telephoto));
+        assert!(matches!(classify_camera("external cam", "external", None), LensType::External));
+    }
+
+    #[test]
+    fn test_picker_label() {
+        let cam = CameraInfo {
+            id: "0".to_string(),
+            facing: "back".to_string(),
+            lens: LensType::Wide,
+            display_name: "Back Camera (Wide)".to_string(),
+            fov_degrees: Some(62.0),
+            resolution: Some("1920x1080".to_string()),
+            supports_zoom: true,
+        };
+        assert_eq!(cam.picker_label(), "📷 Back Camera (Wide) — 1920x1080 (62°) 🔍");
+    }
+}

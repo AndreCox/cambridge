@@ -1,0 +1,11 @@
+# CamBridge udev rules
+# Automatically activate CamBridge when an Android device is connected via USB
+#
+# Install: sudo cp 99-cambridge.rules /etc/udev/rules.d/
+# Reload:  sudo udevadm control --reload-rules
+
+# Match any Android device with ADB interface
+SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}="cambridge.service"
+
+# Generic ADB device match (fallback)
+SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", ACTION=="add", RUN+="/usr/bin/su $env{USER} -c 'cambridge --auto-activate'"

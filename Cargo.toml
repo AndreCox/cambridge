@@ -1,0 +1,20 @@
+[package]
+name = "cambridge"
+version = "0.2.0"
+edition = "2024"
+authors = ["CamBridge Contributors"]
+description = "Turn your Android phone into a webcam using scrcpy + v4l2loopback"
+license = "MIT"
+
+[dependencies]
+iced = { version = "0.14", features = ["tokio", "image"] }
+tokio = { version = "1", features = ["full"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = "0.25"
+dirs = "6"
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true

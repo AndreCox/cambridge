@@ -1,0 +1,14 @@
+[Unit]
+Description=CamBridge - Android Phone Webcam Bridge
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cambridge
+Restart=on-failure
+RestartSec=5
+Environment=DISPLAY=:0
+
+[Install]
+WantedBy=graphical-session.target
