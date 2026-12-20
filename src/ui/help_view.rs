@@ -23,7 +23,7 @@ Install on Fedora:
   sudo dnf install adb scrcpy kmod-v4l2loopback
 
 Load the kernel module:
-  sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"
+  sudo modprobe v4l2loopback card_label=\"CamBridge\"
 
 QUICK START
   1. Enable Developer Options and USB Debugging on your phone
@@ -61,9 +61,15 @@ Stream stops right after starting:
     crashes on it there (it only applies to Display mode)
 
 v4l2loopback not loaded:
-  sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"
+  sudo modprobe v4l2loopback card_label=\"CamBridge\"
   If it is already loaded, parameters only apply on a fresh load:
-  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"
+  stop streaming, then:
+  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback card_label=\"CamBridge\"
+
+Preview fails with \"Not a video capture device\":
+  the module was loaded with exclusive_caps=1, which hides the capture
+  capability while streaming. Stop streaming, then reload without it:
+  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback card_label=\"CamBridge\"
 
 Poor video quality / lag:
   - Reduce resolution or bitrate in Settings

@@ -39,16 +39,15 @@ pub fn is_module_loaded() -> bool {
 }
 
 /// Load the v4l2loopback kernel module (requires root).
-/// Loads with exclusive_caps=1 (required for the device to be seen as a
-/// capture device by camera apps) and the documented card label.
+///
+/// Deliberately NOT exclusive_caps=1: with it, the device advertises only
+/// VIDEO_OUTPUT while a writer is active (v4l2loopback's vidioc_querycap),
+/// and every capture-side reader — the in-app preview, OBS, Chrome — fails
+/// to open it with "Not a video capture device". The default mode
+/// announces both capabilities, which is what virtual-webcam readers need.
 pub fn load_module() -> bool {
     Command::new("pkexec")
-        .args([
-            "modprobe",
-            "v4l2loopback",
-            "exclusive_caps=1",
-            "card_label=CamBridge",
-        ])
+        .args(["modprobe", "v4l2loopback", "card_label=CamBridge"])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)
@@ -81,10 +80,29 @@ pub fn resolve_v4l2_device(
         ));
     }
     Err(if module_loaded {
-        "v4l2loopback is loaded but no loopback device exists. Reload it with: sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 card_label=CamBridge".to_string()
+        "v4l2loopback is loaded but no loopback device exists. Stop streaming, then reload it with: sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback card_label=CamBridge".to_string()
     } else {
-        "v4l2loopback not loaded. Run: sudo modprobe v4l2loopback exclusive_caps=1".to_string()
+        "v4l2loopback not loaded. Run: sudo modprobe v4l2loopback card_label=CamBridge".to_string()
     })
+}
+
+/// Whether the loaded v4l2loopback module was loaded with exclusive_caps
+/// enabled. With it, the device announces only VIDEO_OUTPUT while a writer
+/// is active (v4l2loopback's vidioc_querycap), so capture-side readers —
+/// the in-app preview, OBS, Chrome — fail with "Not a video capture
+/// device".
+pub fn exclusive_caps_active() -> bool {
+    match std::fs::read_to_string("/sys/module/v4l2loopback/parameters/exclusive_caps") {
+        Ok(text) => parse_exclusive_caps(&text),
+        Err(_) => false,
+    }
+}
+
+/// Parse the sysfs value of the exclusive_caps module parameter: a
+/// comma-separated per-device list of booleans, shown as 1/0 or Y/N.
+fn parse_exclusive_caps(text: &str) -> bool {
+    text.split(',')
+        .any(|t| matches!(t.trim(), "1" | "Y" | "y" | "true"))
 }
 
 /// Get info string for a v4l2loopback device.
@@ -141,6 +159,14 @@ mod tests {
     #[test]
     fn resolve_errors_with_load_advice_when_module_missing() {
         let err = resolve_v4l2_device(&missing_path(), &[], false).unwrap_err();
-        assert!(err.contains("sudo modprobe v4l2loopback exclusive_caps=1"));
+        assert!(err.contains("sudo modprobe v4l2loopback card_label=CamBridge"));
+    }
+
+    #[test]
+    fn parse_exclusive_caps_detects_enabled() {
+        assert!(parse_exclusive_caps("1,0,0"));
+        assert!(parse_exclusive_caps("0,Y"));
+        assert!(!parse_exclusive_caps("0,0"));
+        assert!(!parse_exclusive_caps(""));
     }
 }

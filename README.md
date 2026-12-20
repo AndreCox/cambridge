@@ -12,11 +12,13 @@ CamBridge turns your Android phone into a virtual webcam using scrcpy and v4l2lo
 ## Prerequisites (Fedora)
 
     sudo dnf install adb scrcpy kmod-v4l2loopback
-    sudo modprobe v4l2loopback exclusive_caps=1 card_label="CamBridge"
+    sudo modprobe v4l2loopback card_label="CamBridge"
 
-The loopback device number varies by machine — `/dev/video10` is only the default. CamBridge auto-detects the v4l2loopback device when the configured one is missing. If the module is already loaded, parameters only apply on a fresh load, so reload it first:
+The loopback device number varies by machine — `/dev/video10` is only the default. CamBridge auto-detects the v4l2loopback device when the configured one is missing. If the module is already loaded, parameters only apply on a fresh load, so stop streaming and reload it first:
 
-    sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 card_label="CamBridge"
+    sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback card_label="CamBridge"
+
+Do not add `exclusive_caps=1`: while scrcpy is writing, the device then announces only output capability, and readers (CamBridge's preview, OBS, Chrome) fail to open it with "Not a video capture device".
 
 ## Building from Source
 

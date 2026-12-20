@@ -532,6 +532,18 @@ impl App {
             notice = n;
         }
 
+        // exclusive_caps=1 hides the capture capability while a writer is
+        // active (v4l2loopback's vidioc_querycap): readers — the in-app
+        // preview, OBS, Chrome — then fail with "Not a video capture
+        // device". Warn up front instead of letting the preview die.
+        if v4l2::exclusive_caps_active() {
+            let warn = "v4l2loopback was loaded with exclusive_caps=1 — readers cannot open the device while streaming. Stop streaming, then reload: sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback card_label=CamBridge";
+            notice = Some(match notice {
+                Some(n) => format!("{n} {warn}"),
+                None => warn.to_string(),
+            });
+        }
+
         let scrcpy_path =
             scrcpy::find_scrcpy(&self.config.scrcpy_path).ok_or("scrcpy not found.")?;
         let args = scrcpy::build_scrcpy_args(&self.config, self.selected_device.as_deref());
