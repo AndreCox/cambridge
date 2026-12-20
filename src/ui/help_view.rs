@@ -56,6 +56,8 @@ Stream stops right after starting:
   - Grant the camera permission prompt on the phone (first run)
   - Close other apps using the phone's camera
   - Check 'adb devices' still lists the phone (USB disconnect)
+  - \"Screen off while streaming\" is skipped in Camera mode: scrcpy 5.0.1
+    crashes on it there (it only applies to Display mode)
 
 v4l2loopback not loaded:
   sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"

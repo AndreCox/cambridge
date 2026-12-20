@@ -38,7 +38,11 @@ pub fn build_scrcpy_args(
         args.push(format!("{}", config.effective_fps()));
     }
 
-    if config.screen_off {
+    // --turn-screen-off sends TYPE_SET_DISPLAY_POWER, which scrcpy 5.0.1's
+    // camera-mode server does not handle: the server asserts
+    // ("Unexpected message type: 10") and the stream dies. Only pass it in
+    // display mode until upstream fixes camera mode.
+    if config.screen_off && config.video_source != super::config::VideoSource::Camera {
         args.push("--turn-screen-off".to_string());
     }
 
@@ -553,20 +557,27 @@ Camera 3: back camera, FOV 23.0°, 4000x3000
     }
 
     #[test]
-    fn test_turn_screen_off_in_camera_mode() {
+    fn test_turn_screen_off_skipped_in_camera_mode() {
+        // scrcpy 5.0.1's camera-mode server asserts on TYPE_SET_DISPLAY_POWER
+        // (message type 10) and the stream dies, so never pass the flag.
         let mut config = super::super::config::Config::default();
         config.video_source = super::super::config::VideoSource::Camera;
         config.screen_off = true;
         let args = build_scrcpy_args(&config, None);
-        assert!(args.iter().any(|a| a == "--turn-screen-off"));
+        assert!(!args.iter().any(|a| a == "--turn-screen-off"));
     }
 
     #[test]
     fn test_screen_off_respects_toggle() {
         let mut config = super::super::config::Config::default();
+        config.video_source = super::super::config::VideoSource::Display;
         config.screen_off = false;
         let args = build_scrcpy_args(&config, None);
         assert!(!args.iter().any(|a| a == "--turn-screen-off"));
+
+        config.screen_off = true;
+        let args = build_scrcpy_args(&config, None);
+        assert!(args.iter().any(|a| a == "--turn-screen-off"));
     }
 
     #[test]
