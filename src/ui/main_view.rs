@@ -1,4 +1,5 @@
 use std::cell::{Cell, RefCell};
+use std::io::Read;
 use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
@@ -34,7 +35,7 @@ pub struct App {
     pub listing_cameras: bool,
     pub camera_detail: String,
     scrcpy_child_id: Option<u32>,
-    stream_watch_rx: Option<mpsc::Receiver<String>>,
+    stream_watch_rx: Option<mpsc::Receiver<(String, String)>>,
     devices_rx: Option<mpsc::Receiver<Vec<AdbDevice>>>,
     camera_result_rx: Option<mpsc::Receiver<Vec<scrcpy::CameraInfo>>>,
     settings_status_rx: Option<mpsc::Receiver<String>>,
@@ -162,12 +163,18 @@ impl App {
         }
         // scrcpy exit monitoring
         if let Some(rx) = self.stream_watch_rx.as_ref()
-            && let Ok(reason) = rx.try_recv()
+            && let Ok((reason, stderr_tail)) = rx.try_recv()
         {
             self.stream_watch_rx = None;
             self.is_streaming = false;
             self.stop_preview();
             self.status = format!("Stopped: {reason}");
+            // Surface scrcpy's own output when it exited unexpectedly —
+            // the real cause (camera permission, busy camera, device
+            // errors) is in its stderr.
+            if reason != "stream ended" && !stderr_tail.trim().is_empty() {
+                self.error = Some(stderr_tail);
+            }
         }
         // Settings background tasks (autostart / udev toggles via pkexec)
         if let Some(rx) = self.settings_status_rx.as_ref()
@@ -525,18 +532,29 @@ impl App {
             scrcpy::find_scrcpy(&self.config.scrcpy_path).ok_or("scrcpy not found.")?;
         let args = scrcpy::build_scrcpy_args(&self.config, self.selected_device.as_deref());
 
-        // stdout/stderr are deliberately null: nothing reads the pipes, and
-        // an unread pipe can block scrcpy once the buffer fills.
+        // stdout stays null (nothing reads it); stderr is piped and drained
+        // by a helper thread — an unread pipe can block scrcpy once the
+        // buffer fills. The tail is reported if scrcpy exits unexpectedly.
         let mut child = std::process::Command::new(&scrcpy_path)
             .args(&args)
             .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
             .spawn()
             .map_err(|e| format!("Failed to launch scrcpy: {e}"))?;
 
         self.scrcpy_child_id = Some(child.id());
         let (tx, rx) = mpsc::channel();
         self.stream_watch_rx = Some(rx);
+        let stderr_pipe = child.stderr.take();
+        let drain = thread::spawn(move || {
+            let mut text = String::new();
+            if let Some(mut pipe) = stderr_pipe {
+                let _ = pipe.read_to_string(&mut text);
+            }
+            let lines: Vec<&str> = text.lines().collect();
+            let start = lines.len().saturating_sub(15);
+            lines[start..].join("\n")
+        });
         // Reap the child off the UI thread and report why it exited.
         thread::spawn(move || {
             let reason = match child.wait() {
@@ -554,7 +572,8 @@ impl App {
                 }
                 Err(e) => format!("failed to wait for scrcpy: {e}"),
             };
-            let _ = tx.send(reason);
+            let tail = drain.join().unwrap_or_default();
+            let _ = tx.send((reason, tail));
         });
         Ok(notice)
     }
@@ -930,12 +949,19 @@ pub(crate) fn sync_ui(app: &App, h: &mut MainHandles) {
     // Preview status
     let preview_text = if app.config.show_preview {
         if app.is_streaming {
-            let w = app.config.effective_width();
-            let hgt = app.config.effective_height();
-            format!(
-                "Preview: {w}×{hgt} · {} fps · {} frames",
-                app.preview_fps, app.preview_frames
-            )
+            if app.preview_frames == 0 && app.preview_tick_count >= 50 {
+                format!(
+                    "Preview: no frames from {} yet — scrcpy may not be writing to it",
+                    app.config.v4l2_device
+                )
+            } else {
+                let w = app.config.effective_width();
+                let hgt = app.config.effective_height();
+                format!(
+                    "Preview: {w}×{hgt} · {} fps · {} frames",
+                    app.preview_fps, app.preview_frames
+                )
+            }
         } else if !app.ffmpeg_available {
             "⚠ ffmpeg required for preview".to_string()
         } else {
@@ -1129,5 +1155,47 @@ mod tests {
         app.select_fps_preset(2);
         assert_eq!(app.config.resolution, Resolution::R1080p);
         assert_eq!(app.config.fps_preset, FpsPreset::Fps60);
+    }
+
+    /// Feed an scrcpy exit report (reason + stderr tail) through poll().
+    fn poll_stream_exit(app: &mut App, reason: &str, tail: &str) {
+        let (tx, rx) = mpsc::channel();
+        tx.send((reason.to_string(), tail.to_string())).unwrap();
+        app.stream_watch_rx = Some(rx);
+        app.is_streaming = true;
+        app.poll();
+    }
+
+    #[test]
+    fn abnormal_exit_surfaces_stderr_tail() {
+        let mut app = App::default();
+        poll_stream_exit(
+            &mut app,
+            "scrcpy exited with code 1",
+            "ERROR: camera in use",
+        );
+        assert!(!app.is_streaming);
+        assert_eq!(app.status, "Stopped: scrcpy exited with code 1");
+        // scrcpy's own output must reach the error line — it is the only
+        // place the real cause shows up.
+        assert_eq!(app.error.as_deref(), Some("ERROR: camera in use"));
+    }
+
+    #[test]
+    fn clean_exit_does_not_set_error() {
+        let mut app = App::default();
+        poll_stream_exit(&mut app, "stream ended", "INFO: scrcpy stats");
+        assert!(!app.is_streaming);
+        assert_eq!(app.status, "Stopped: stream ended");
+        assert_eq!(app.error, None);
+    }
+
+    #[test]
+    fn abnormal_exit_with_empty_stderr_has_no_error() {
+        let mut app = App::default();
+        poll_stream_exit(&mut app, "device disconnected", "   ");
+        assert!(!app.is_streaming);
+        assert_eq!(app.status, "Stopped: device disconnected");
+        assert_eq!(app.error, None);
     }
 }

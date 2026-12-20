@@ -4,7 +4,7 @@ CamBridge: Android phone → virtual webcam GUI, built with Rust + libui 0.4 (na
 
 ## Commands
 
-- `cargo test` — 25 unit tests: `src/core/scrcpy.rs` (arg building + camera parsing), `src/core/device.rs` (ADB output parsing), `src/core/v4l2.rs` (device resolution fallbacks), and `src/ui/main_view.rs` (App selection state machine — device/camera/preset selection logic is pure Rust, testable headlessly). Fast, no hardware needed.
+- `cargo test` — 28 unit tests: `src/core/scrcpy.rs` (arg building + camera parsing), `src/core/device.rs` (ADB output parsing), `src/core/v4l2.rs` (device resolution fallbacks), and `src/ui/main_view.rs` (App selection state machine + stream-exit reporting — pure Rust, testable headlessly). Fast, no hardware needed.
 - `cargo run` — launches the libui GUI; requires a display. On Wayland, force X11 for inspectability: `GDK_BACKEND=x11`.
 - `cargo clippy` — tree is clippy-clean. `cargo fmt` — tree is rustfmt-conformant (edition 2024); use `rustfmt --edition 2024 <file>` (plain `rustfmt` defaults to edition 2015 and produces wrong output).
 - First build compiles the vendored libui-ng C library via CMake-style `cc` build (minutes); needs `cmake`, `gcc`, and GTK3 dev headers on Linux (`sudo dnf install cmake gcc gtk3-devel`).
@@ -18,7 +18,7 @@ CamBridge: Android phone → virtual webcam GUI, built with Rust + libui 0.4 (na
 - The UI runs a manual event loop: `EventLoop::next_event_tick()` blocks on UI events; every 100 ms the loop calls `app.poll()` (drains the mpsc channels) then `sync_all()` (reconciles widget state). All background work (device listing, camera detection, scrcpy exit monitoring, preview frames) is polled via `std::sync::mpsc` channels. Never add blocking calls to `update()`/`App::default()` or to the tick closure — spawn a thread + channel instead.
 - Widgets are cloned into callbacks and into `MainHandles`/`SettingsHandles` (same widget, no copies). Comboboxes/checkboxes are rebuilt under a `suppress: Rc<Cell<bool>>` flag because GTK `uiComboboxSetSelected`/`uiCheckboxSetChecked` emit their signals (blocking the flag prevents callback recursion). Entries/spinboxes are only written at build/reset via `apply_all` — never from the tick, to avoid clobbering in-flight edits.
 - Streaming is intentionally shell-out: scrcpy, adb, v4l2-ctl, ffmpeg, and the v4l2loopback kernel module are external system deps, never Rust crates (see `preview.rs` comment: no simple v4l2 Rust binding). Runtime deps: `sudo dnf install adb scrcpy kmod-v4l2loopback` + `modprobe v4l2loopback exclusive_caps=1`.
-- scrcpy is spawned with `Stdio::null()` and reaped by a monitor thread that reports its exit via a channel (unread pipes would block it; leaked children would keep running after the app exits). `App::shutdown()` (wired to the window's `on_closing`) kills the stream + preview on window close.
+- scrcpy is spawned with stdout null and stderr piped into a drain thread (an unread pipe would block it; leaked children would keep running after the app exits); a monitor thread reaps it and reports its exit plus the stderr tail via a channel — the tail lands in the error line on unexpected exits. `App::shutdown()` (wired to the window's `on_closing`) kills the stream + preview on window close.
 - libui 0.4 cannot draw bitmaps (`Brush::Image` is stubbed, no `uiDrawImage`), so the live video preview was dropped: the ffmpeg `Preview` grabber still runs and its FPS/stats are shown as text in the Main tab.
 
 ## Gotchas

@@ -31,6 +31,12 @@ QUICK START
   3. Open CamBridge, select your device, click Start Streaming
   4. Select CamBridge as the camera in Zoom, OBS, etc.
 
+VIDEO PREVIEW
+CamBridge has no in-app video window (the UI toolkit cannot draw video).
+While streaming, the Preview section on the Main tab shows capture stats
+(fps/frames) only. To view the stream, point a camera app (Zoom, OBS,
+your browser) at the CamBridge v4l2loopback device.
+
 AUTO-START
 Systemd service for login auto-start:
   cambridge --install-service
@@ -45,8 +51,16 @@ No devices found:
   - Try a different USB cable (must support data)
   - Accept the RSA key prompt on your phone
 
+Stream stops right after starting:
+  - Read the red error line: it shows scrcpy's own output
+  - Grant the camera permission prompt on the phone (first run)
+  - Close other apps using the phone's camera
+  - Check 'adb devices' still lists the phone (USB disconnect)
+
 v4l2loopback not loaded:
   sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"
+  If it is already loaded, parameters only apply on a fresh load:
+  sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 card_label=\"CamBridge\"
 
 Poor video quality / lag:
   - Reduce resolution or bitrate in Settings
