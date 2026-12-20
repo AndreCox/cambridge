@@ -57,9 +57,10 @@ pub fn build_scrcpy_args(
     args.push(config.v4l2_device.clone());
     args.push("--no-audio".to_string());
 
-    if config.video_source == super::config::VideoSource::Display {
-        args.push("--no-video-playback".to_string());
-    }
+    // Output goes to the v4l2 sink, not a window: suppress scrcpy's
+    // playback window in both modes (the documented --v4l2-sink combo —
+    // without it camera mode pops open a second window).
+    args.push("--no-video-playback".to_string());
 
     if config.show_overlay {
         args.push("--show-touches".to_string());
@@ -183,9 +184,17 @@ impl CameraInfo {
     }
 }
 
+/// Description text for lens-keyword matching, with capability markers
+/// stripped: "zoom-range=..." is a zoom-support marker, not a lens
+/// description — it must not trigger telephoto/zoom qualifiers (a front
+/// camera with zoom support was being labeled "Front Camera (Telephoto)").
+fn lens_description(description: &str) -> String {
+    description.to_lowercase().replace("zoom-range", "")
+}
+
 /// Classify camera lens type from description string and FOV.
 fn classify_camera(description: &str, facing: &str, fov: Option<f64>) -> LensType {
-    let lower = description.to_lowercase();
+    let lower = lens_description(description);
 
     // Front-facing trumps everything
     if facing == "front" || lower.contains("front") {
@@ -242,7 +251,7 @@ fn build_display_name(facing: &str, lens: &LensType, description: &str, has_fov:
     };
 
     // Try to extract any extra qualifiers from the description
-    let lower = description.to_lowercase();
+    let lower = lens_description(description);
     let qualifier = if lower.contains("ultrawide") || lower.contains("ultra-wide") {
         Some("Ultra-Wide")
     } else if lower.contains("telephoto") || lower.contains("tele") || lower.contains("zoom") {
@@ -581,6 +590,45 @@ INFO: --> (usb) c5161406 device CPH2655
         let args = build_scrcpy_args(&config, None);
         assert!(args.iter().any(|a| a == "--camera-id"));
         assert!(!args.iter().any(|a| a == "--camera-facing"));
+    }
+
+    #[test]
+    fn test_no_video_playback_in_both_modes() {
+        // Output goes to the v4l2 sink; scrcpy's window must never pop
+        // open (documented --v4l2-sink combo).
+        for source in [
+            super::super::config::VideoSource::Camera,
+            super::super::config::VideoSource::Display,
+        ] {
+            let mut config = super::super::config::Config::default();
+            config.video_source = source.clone();
+            let args = build_scrcpy_args(&config, None);
+            assert!(
+                args.iter().any(|a| a == "--no-video-playback"),
+                "missing --no-video-playback for {source:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_zoom_range_is_not_a_lens_keyword() {
+        // "zoom-range=" is a capability marker: a front camera with zoom
+        // support must not be labeled "(Telephoto)".
+        let cams = parse_camera_list(
+            "    --camera-id=1    (front, 3280x2464, fps=[30], zoom-range=1.0x-4.0x)",
+        );
+        assert_eq!(cams[0].display_name, "Front Camera");
+        assert!(cams[0].supports_zoom);
+
+        let cams = parse_camera_list(
+            "    --camera-id=0    (back, 4000x3000, fps=[30], zoom-range=2.0x-5.0x)",
+        );
+        assert_eq!(cams[0].display_name, "Back Camera");
+        assert!(cams[0].supports_zoom);
+
+        // A real lens keyword still qualifies.
+        let cams = parse_camera_list("    --camera-id=2    (back, telephoto, 4000x3000)");
+        assert_eq!(cams[0].display_name, "Back Camera (Telephoto)");
     }
 
     #[test]

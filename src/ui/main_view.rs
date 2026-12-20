@@ -44,6 +44,7 @@ pub struct App {
     preview_sec_frames: u32,
     preview_fps: u32,
     preview_tick_count: u32,
+    preview_last_seq: u64,
     avail_tick_count: u32,
     pub device_combo_dirty: bool,
     pub camera_combo_dirty: bool,
@@ -96,6 +97,7 @@ impl Default for App {
             preview_sec_frames: 0,
             preview_fps: 0,
             preview_tick_count: 0,
+            preview_last_seq: 0,
             avail_tick_count: 0,
             device_combo_dirty: true,
             camera_combo_dirty: true,
@@ -183,16 +185,18 @@ impl App {
             self.settings_status_rx = None;
             self.status = report;
         }
-        // Periodic preview frame stats
+        // Periodic preview frame stats: the grabber pushes frames
+        // continuously; count the generations that arrived since the last
+        // poll.
         if self.is_streaming && self.config.show_preview {
             self.preview_tick_count += 1;
-            if self.preview_tick_count.is_multiple_of(3)
-                && let Some(ref preview) = self.preview
-            {
-                preview.grab_frame();
-                if preview.latest_frame_pixels().is_some() {
-                    self.preview_frames += 1;
-                    self.preview_sec_frames += 1;
+            if let Some(ref preview) = self.preview {
+                let seq = preview.frame_seq();
+                if seq != self.preview_last_seq {
+                    let delta = seq - self.preview_last_seq;
+                    self.preview_frames += delta;
+                    self.preview_sec_frames += delta as u32;
+                    self.preview_last_seq = seq;
                 }
             }
             if self.preview_tick_count.is_multiple_of(10) {
@@ -607,6 +611,7 @@ impl App {
         self.preview_frames = 0;
         self.preview_fps = 0;
         self.preview_tick_count = 0;
+        self.preview_last_seq = 0;
     }
 
     fn stop_preview(&mut self) {
@@ -958,7 +963,12 @@ pub(crate) fn sync_ui(app: &App, h: &mut MainHandles) {
     // Preview status
     let preview_text = if app.config.show_preview {
         if app.is_streaming {
-            if app.preview_frames == 0 && app.preview_tick_count >= 50 {
+            if let Some(fail) = app.preview.as_ref().and_then(|p| p.failure()) {
+                // Surface the grabber's error instead of a silent 0 fps.
+                let first = fail.lines().next().unwrap_or("").trim();
+                let shown: String = first.chars().take(160).collect();
+                format!("Preview failed: {shown}")
+            } else if app.preview_frames == 0 && app.preview_tick_count >= 50 {
                 format!(
                     "Preview: no frames from {} yet — scrcpy may not be writing to it",
                     app.config.v4l2_device
