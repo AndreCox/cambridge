@@ -32,10 +32,11 @@ QUICK START
   4. Select CamBridge as the camera in Zoom, OBS, etc.
 
 VIDEO PREVIEW
-CamBridge has no in-app video window (the UI toolkit cannot draw video).
-While streaming, the Preview section on the Main tab shows capture stats
-(fps/frames) only. To view the stream, point a camera app (Zoom, OBS,
-your browser) at the CamBridge v4l2loopback device.
+While streaming, the Preview section on the Main tab shows a live
+thumbnail of the camera feed plus capture stats (fps/frames). The UI
+toolkit cannot draw full-resolution video, so for a full-size view,
+point a camera app (Zoom, OBS, your browser) at the CamBridge
+v4l2loopback device.
 
 AUTO-START
 Systemd service for login auto-start:

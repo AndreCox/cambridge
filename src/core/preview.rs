@@ -1,8 +1,13 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
+
+/// Fixed thumbnail size for the in-app preview image. The grabber scales +
+/// pads to this; the stats line still reports the stream resolution.
+pub const PREVIEW_WIDTH: u32 = 480;
+pub const PREVIEW_HEIGHT: u32 = 270;
 
 /// Preview state: frame grabber reading from v4l2loopback device
 pub struct Preview {
@@ -11,6 +16,7 @@ pub struct Preview {
     pub height: u32,
     running: Arc<AtomicBool>,
     latest_frame: Arc<Mutex<Option<Vec<u8>>>>,
+    frame_seq: Arc<AtomicU64>,
     request_tx: Option<mpsc::SyncSender<()>>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
@@ -23,6 +29,7 @@ impl Preview {
             height,
             running: Arc::new(AtomicBool::new(false)),
             latest_frame: Arc::new(Mutex::new(None)),
+            frame_seq: Arc::new(AtomicU64::new(0)),
             request_tx: None,
             worker: None,
         }
@@ -43,6 +50,7 @@ impl Preview {
         let h = self.height;
         let running = self.running.clone();
         let frame_store = self.latest_frame.clone();
+        let frame_seq = self.frame_seq.clone();
         let (request_tx, request_rx) = mpsc::sync_channel(1);
         self.request_tx = Some(request_tx);
 
@@ -59,7 +67,7 @@ impl Preview {
                 if !running.load(Ordering::SeqCst) {
                     break;
                 }
-                capture_frame(&device, w, h, &running, &frame_store);
+                capture_frame(&device, w, h, &running, &frame_store, &frame_seq);
             }
         }));
     }
@@ -78,6 +86,13 @@ impl Preview {
     /// Returns None if no frame yet.
     pub fn latest_frame_pixels(&self) -> Option<Vec<u8>> {
         self.latest_frame.lock().unwrap().clone()
+    }
+
+    /// Generation counter, incremented after each successfully stored
+    /// frame. Readers compare it against the last displayed generation to
+    /// avoid re-uploading unchanged frames.
+    pub fn frame_seq(&self) -> u64 {
+        self.frame_seq.load(Ordering::SeqCst)
     }
 
     /// Request a frame capture. The request is dropped if the worker is
@@ -113,6 +128,7 @@ fn capture_frame(
     h: u32,
     running: &Arc<AtomicBool>,
     frame_store: &Arc<Mutex<Option<Vec<u8>>>>,
+    frame_seq: &Arc<AtomicU64>,
 ) {
     let filter = format!(
         "scale={w}:{h}:force_original_aspect_ratio=decrease,pad={w}:{h}:(ow-iw)/2:(oh-ih)/2"
@@ -174,6 +190,10 @@ fn capture_frame(
     if running.load(Ordering::SeqCst) && pixels.len() >= (w * h * 4) as usize {
         let mut guard = frame_store.lock().unwrap();
         *guard = Some(pixels);
+        drop(guard);
+        // Increment only after the frame is stored, so a reader that sees
+        // a new generation is guaranteed to find the matching pixels.
+        frame_seq.fetch_add(1, Ordering::SeqCst);
     }
 }
 

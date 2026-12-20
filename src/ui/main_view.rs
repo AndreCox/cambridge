@@ -9,7 +9,7 @@ use libui::prelude::*;
 
 use crate::core::config::{CameraFacing, Config, FpsPreset, Resolution, VideoSource};
 use crate::core::device::{self, AdbDevice};
-use crate::core::preview::Preview;
+use crate::core::preview::{PREVIEW_HEIGHT, PREVIEW_WIDTH, Preview};
 use crate::core::scrcpy;
 use crate::core::v4l2;
 
@@ -599,8 +599,8 @@ impl App {
     fn start_preview(&mut self) {
         let mut preview = Preview::new(
             self.config.v4l2_device.clone(),
-            self.config.effective_width(),
-            self.config.effective_height(),
+            PREVIEW_WIDTH,
+            PREVIEW_HEIGHT,
         );
         preview.start();
         self.preview = Some(preview);
@@ -633,7 +633,9 @@ pub(crate) struct MainHandles {
     display_label: Label,
     res_combo: Combobox,
     fps_combo: Combobox,
+    preview_image: ImageView,
     preview_label: Label,
+    preview_seq_shown: u64,
     start_btn: Button,
     status_label: Label,
     error_label: Label,
@@ -771,8 +773,13 @@ pub(crate) fn build(ui: &UI, app: &Rc<RefCell<App>>) -> (Control, MainHandles) {
 
     // ── Preview group ──
     let preview_label = Label::new("");
+    let preview_image = ImageView::new();
+    let mut preview_box = VerticalBox::new();
+    preview_box.set_padded(true);
+    preview_box.append(preview_image.clone(), LayoutStrategy::Compact);
+    preview_box.append(preview_label.clone(), LayoutStrategy::Compact);
     let mut preview_group = Group::new("👁 Preview");
-    preview_group.set_child(preview_label.clone());
+    preview_group.set_child(preview_box);
     page.append(preview_group.clone(), LayoutStrategy::Compact);
 
     // ── Control section ──
@@ -809,7 +816,9 @@ pub(crate) fn build(ui: &UI, app: &Rc<RefCell<App>>) -> (Control, MainHandles) {
         display_label,
         res_combo,
         fps_combo,
+        preview_image,
         preview_label,
+        preview_seq_shown: 0,
         start_btn,
         status_label,
         error_label,
@@ -971,6 +980,25 @@ pub(crate) fn sync_ui(app: &App, h: &mut MainHandles) {
         "Enable in Settings → Show live preview".to_string()
     };
     h.preview_label.set_text(&preview_text);
+
+    // Live preview image: push the newest grabbed frame to the widget,
+    // only when a new generation arrived (frame_seq).
+    if app.config.show_preview && app.is_streaming {
+        if let Some(ref preview) = app.preview {
+            let seq = preview.frame_seq();
+            if seq != h.preview_seq_shown
+                && let Some(pixels) = preview.latest_frame_pixels()
+            {
+                let w = preview.width as i32;
+                let hgt = preview.height as i32;
+                h.preview_image
+                    .set_pixels(&pixels, w, hgt, (preview.width * 4) as i32);
+                h.preview_seq_shown = seq;
+            }
+        }
+    } else {
+        h.preview_seq_shown = 0;
+    }
 
     // Start/stop button
     let can_start = app.adb_available

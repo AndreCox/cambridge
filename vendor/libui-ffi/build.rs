@@ -224,6 +224,7 @@ fn main() {
                 "unix/grid.c",
                 "unix/group.c",
                 "unix/image.c",
+                "unix/imageview.c",
                 "unix/label.c",
                 "unix/main.c",
                 "unix/menu.c",

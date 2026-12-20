@@ -903,6 +903,40 @@ _UI_EXTERN uiLabel *uiNewLabel(const char *text);
 
 
 /**
+ * A control that displays a raster image.
+ *
+ * CamBridge addition: a minimal image view used for the live camera
+ * preview. Linux/GTK3 backend only.
+ *
+ * @struct uiImageView
+ * @extends uiControl
+ * @ingroup static
+ */
+typedef struct uiImageView uiImageView;
+#define uiImageView(this) ((uiImageView *) (this))
+
+/**
+ * Creates a new image view.
+ *
+ * @returns A new uiImageView instance.
+ * @memberof uiImageView @static
+ */
+_UI_EXTERN uiImageView *uiNewImageView(void);
+
+/**
+ * Sets the image from raw RGBA pixels.
+ *
+ * @param v uiImageView instance.
+ * @param pixels Raw pixel data, 4 bytes per pixel (RGBA), row-major. Data is copied internally. Ownership is not transferred.
+ * @param pixelWidth Width of the pixel data, in pixels.
+ * @param pixelHeight Height of the pixel data, in pixels.
+ * @param byteStride Number of bytes per row of pixel data.
+ * @memberof uiImageView
+ */
+_UI_EXTERN void uiImageViewSetPixels(uiImageView *v, void *pixels, int pixelWidth, int pixelHeight, int byteStride);
+
+
+/**
  * A multi page control interface that displays one page at a time.
  *
  * Each page/tab has an associated label that can be selected to switch

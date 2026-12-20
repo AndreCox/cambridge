@@ -25,6 +25,8 @@ mod fontbutton;
 pub use self::fontbutton::*;
 mod form;
 pub use self::form::*;
+mod imageview;
+pub use self::imageview::*;
 mod label;
 pub use self::label::*;
 mod layout;
