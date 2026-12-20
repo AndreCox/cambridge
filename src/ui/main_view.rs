@@ -43,6 +43,7 @@ pub struct App {
     preview_sec_frames: u32,
     preview_fps: u32,
     preview_tick_count: u32,
+    avail_tick_count: u32,
     pub device_combo_dirty: bool,
     pub camera_combo_dirty: bool,
     pub quick_dirty: bool,
@@ -94,6 +95,7 @@ impl Default for App {
             preview_sec_frames: 0,
             preview_fps: 0,
             preview_tick_count: 0,
+            avail_tick_count: 0,
             device_combo_dirty: true,
             camera_combo_dirty: true,
             quick_dirty: true,
@@ -117,6 +119,13 @@ impl App {
     /// Poll all background channels and refresh derived state. Called from
     /// the tick loop, which runs on the UI thread.
     pub(crate) fn poll(&mut self) {
+        // Re-check v4l2 availability (~1 Hz): the module may be loaded or
+        // unloaded while the app runs; the startup snapshot goes stale.
+        // Cheap: is_module_loaded() is a /sys stat, no process spawn.
+        self.avail_tick_count += 1;
+        if self.avail_tick_count.is_multiple_of(10) {
+            self.v4l2_available = v4l2::is_module_loaded();
+        }
         // Device listing result
         if let Some(rx) = self.devices_rx.as_ref()
             && let Ok(devices) = rx.try_recv()
@@ -465,20 +474,26 @@ impl App {
     // ─── Stream control ────────────────────────────────────────────
 
     pub(crate) fn start_stream(&mut self) {
-        if let Err(e) = self.start_stream_inner() {
-            self.error = Some(e);
-            self.status = "Failed to start".to_string();
-            return;
-        }
-        self.is_streaming = true;
-        self.error = None;
-        self.status = "Streaming...".to_string();
-        if self.config.show_preview {
-            self.start_preview();
+        match self.start_stream_inner() {
+            Ok(notice) => {
+                self.is_streaming = true;
+                self.error = None;
+                self.status = match notice {
+                    Some(n) => format!("Streaming... ({n})"),
+                    None => "Streaming...".to_string(),
+                };
+                if self.config.show_preview {
+                    self.start_preview();
+                }
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.status = "Failed to start".to_string();
+            }
         }
     }
 
-    fn start_stream_inner(&mut self) -> Result<(), String> {
+    fn start_stream_inner(&mut self) -> Result<Option<String>, String> {
         if !self.adb_available {
             return Err("ADB not available. Install adb.".into());
         }
@@ -491,11 +506,19 @@ impl App {
         if self.selected_device.is_none() {
             return Err("No device selected.".into());
         }
+        let mut notice: Option<String> = None;
         if !v4l2::device_exists(&self.config.v4l2_device) {
-            return Err(format!(
-                "v4l2 device {} not found. Run: sudo modprobe v4l2loopback exclusive_caps=1",
-                self.config.v4l2_device
-            ));
+            // The configured path may be missing (the /dev/video10 default
+            // is only a convention): fall back to discovered loopback
+            // devices, or give precise fix-up advice.
+            let found = v4l2::find_v4l2loopback_devices();
+            let (device, n) = v4l2::resolve_v4l2_device(
+                &self.config.v4l2_device,
+                &found,
+                v4l2::is_module_loaded(),
+            )?;
+            self.config.v4l2_device = device;
+            notice = n;
         }
 
         let scrcpy_path =
@@ -533,7 +556,7 @@ impl App {
             };
             let _ = tx.send(reason);
         });
-        Ok(())
+        Ok(notice)
     }
 
     pub(crate) fn stop_stream(&mut self) {

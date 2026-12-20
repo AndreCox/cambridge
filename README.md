@@ -14,6 +14,10 @@ CamBridge turns your Android phone into a virtual webcam using scrcpy and v4l2lo
     sudo dnf install adb scrcpy kmod-v4l2loopback
     sudo modprobe v4l2loopback exclusive_caps=1 card_label="CamBridge"
 
+The loopback device number varies by machine — `/dev/video10` is only the default. CamBridge auto-detects the v4l2loopback device when the configured one is missing. If the module is already loaded, parameters only apply on a fresh load, so reload it first:
+
+    sudo modprobe -r v4l2loopback && sudo modprobe v4l2loopback exclusive_caps=1 card_label="CamBridge"
+
 ## Building from Source
 
 Requires Rust 1.85+ (edition 2024), plus build tools and GTK3 headers:
