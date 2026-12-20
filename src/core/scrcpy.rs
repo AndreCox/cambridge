@@ -16,19 +16,20 @@ pub fn build_scrcpy_args(
     if config.video_source == super::config::VideoSource::Camera {
         args.push("--video-source=camera".to_string());
 
-        // Camera facing direction (used as fallback / filter)
-        let facing = match config.camera_facing {
-            super::config::CameraFacing::Front => "front",
-            super::config::CameraFacing::Back => "back",
-            super::config::CameraFacing::External => "external",
-        };
-        args.push("--camera-facing".to_string());
-        args.push(facing.to_string());
-
-        // Specific camera id overrides facing
+        // scrcpy rejects --camera-id together with --camera-facing
+        // ("Cannot specify both"): an explicit id wins, otherwise the
+        // facing selects the camera.
         if !config.camera_id.is_empty() {
             args.push("--camera-id".to_string());
             args.push(config.camera_id.clone());
+        } else {
+            let facing = match config.camera_facing {
+                super::config::CameraFacing::Front => "front",
+                super::config::CameraFacing::Back => "back",
+                super::config::CameraFacing::External => "external",
+            };
+            args.push("--camera-facing".to_string());
+            args.push(facing.to_string());
         }
 
         args.push("--camera-fps".to_string());
@@ -159,9 +160,16 @@ pub struct CameraInfo {
 }
 
 impl CameraInfo {
-    /// Label shown in the camera picker dropdown
+    /// Label shown in the camera picker dropdown. Includes the camera id:
+    /// several lenses often share a display name (e.g. multiple "back"
+    /// cameras), and the id is what --camera-id needs.
     pub fn picker_label(&self) -> String {
-        let mut label = format!("{} {}", self.lens.icon(), self.display_name);
+        let mut label = format!(
+            "{} {} — ID {}",
+            self.lens.icon(),
+            self.display_name,
+            self.id
+        );
         if let Some(res) = &self.resolution {
             label.push_str(&format!(" — {res}"));
         }
@@ -220,7 +228,12 @@ fn classify_camera(description: &str, facing: &str, fov: Option<f64>) -> LensTyp
 }
 
 /// Build a display name from description fields.
-fn build_display_name(facing: &str, lens: &LensType, description: &str) -> String {
+///
+/// A lens qualifier is only appended when there is evidence for it (a lens
+/// keyword in the description, or an FOV-based classification): scrcpy's
+/// list format reports neither, so every back camera would otherwise be
+/// labeled "Wide".
+fn build_display_name(facing: &str, lens: &LensType, description: &str, has_fov: bool) -> String {
     let facing_cap = match facing {
         "front" => "Front",
         "back" => "Back",
@@ -231,24 +244,30 @@ fn build_display_name(facing: &str, lens: &LensType, description: &str) -> Strin
     // Try to extract any extra qualifiers from the description
     let lower = description.to_lowercase();
     let qualifier = if lower.contains("ultrawide") || lower.contains("ultra-wide") {
-        "Ultra-Wide"
+        Some("Ultra-Wide")
     } else if lower.contains("telephoto") || lower.contains("tele") || lower.contains("zoom") {
-        "Telephoto"
+        Some("Telephoto")
     } else if lower.contains("wide") && !lower.contains("ultra") {
-        "Wide"
+        Some("Wide")
     } else if lower.contains("macro") {
-        "Macro"
+        Some("Macro")
     } else if lower.contains("depth") {
-        "Depth"
+        Some("Depth")
     } else if lower.contains("ir") || lower.contains("infrared") {
-        "IR"
+        Some("IR")
     } else if lower.contains("mono") || lower.contains("monochrome") {
-        "Monochrome"
+        Some("Monochrome")
     } else {
-        lens.display_name()
+        None
     };
 
-    format!("{facing_cap} Camera ({qualifier})")
+    match qualifier {
+        Some(q) => format!("{facing_cap} Camera ({q})"),
+        // No keyword: trust an FOV-based classification, otherwise stay
+        // plain — "Back Camera" without a lens claim.
+        None if has_fov => format!("{facing_cap} Camera ({})", lens.display_name()),
+        None => format!("{facing_cap} Camera"),
+    }
 }
 
 /// List all cameras via `scrcpy --list-cameras -s <serial>`.
@@ -269,71 +288,60 @@ pub fn list_cameras(scrcpy_path: &str, serial: Option<&str>) -> Vec<CameraInfo> 
     }
 }
 
-/// Parse scrcpy --list-cameras output.
+/// Parse `scrcpy --list-cameras` output.
 ///
-/// Typical scrcpy v3 output format:
-///   Camera 0: back camera, FOV 62.0°, 1920x1080
-///   Camera 1: front camera, FOV 78.0°, 1280x720
-///   Camera 2: back camera, FOV 120.0°, 1920x1080
-///   Camera 3: back camera, FOV 23.0°, 4000x3000
+/// Real format (scrcpy 2.x–5.x, server-side `LogUtils.buildCameraListMessage`):
+///   [server] INFO: List of cameras:
+///       --camera-id=0    (back, 4608x3456, fps=[10, 15, 28, 30])
+///       --camera-id=1    (front, 3264x2448, fps=[15, 30], zoom-range=1.0x-4.0x)
 ///
-/// Some devices also report (from Android Camera2 API):
-///   Camera 0: back (wide) camera, FOV 62.0°, 50MP, zoom: 0.5x-2.0x
+/// Only `--camera-id=` lines are cameras; everything else (INFO lines, the
+/// server-push stats, the header) is ignored. An earlier "Camera N: ..."
+/// parser matched colon-containing junk lines instead of the real camera
+/// lines (which contain no colon), producing a row of identical bogus
+/// "Back Camera (Wide)" entries with garbage ids.
 fn parse_camera_list(text: &str) -> Vec<CameraInfo> {
     let mut cameras = Vec::new();
 
     for line in text.lines() {
         let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with("WARN")
-            || trimmed.starts_with("ERROR")
-            || trimmed.starts_with("scrcpy")
-        {
+        let Some(rest) = trimmed.strip_prefix("--camera-id=") else {
+            continue;
+        };
+
+        // The id runs until whitespace or the attribute group's '('.
+        let id: String = rest
+            .chars()
+            .take_while(|c| !c.is_whitespace() && *c != '(')
+            .collect();
+        if id.is_empty() {
             continue;
         }
 
-        // "Camera 0: back camera, FOV 62.0°, 1920x1080"
-        // "Camera 1: front camera, FOV 78.0°"
-        let (id, rest): (String, String) = if let Some(colon_pos) = trimmed.find(':') {
-            let id_part = trimmed[..colon_pos].trim();
-            let rest = trimmed[colon_pos + 1..].trim().to_string();
-            let id = if let Some(num) = id_part.strip_prefix("Camera ") {
-                num.trim().to_string()
+        // Facing: first word inside the parenthesized attribute group.
+        let facing = if let Some(open) = rest.find('(') {
+            let inner = rest[open + 1..].to_lowercase();
+            if inner.starts_with("front") {
+                "front"
+            } else if inner.starts_with("external") {
+                "external"
             } else {
-                id_part.to_string()
-            };
-            (id, rest)
+                "back"
+            }
         } else {
-            continue;
+            "back"
         };
 
-        // Parse facing: look for front/back/external at start of description
-        let lower = rest.to_lowercase();
-        let facing = if lower.starts_with("front") {
-            "front".to_string()
-        } else if lower.starts_with("back") {
-            "back".to_string()
-        } else if lower.starts_with("external") {
-            "external".to_string()
-        } else {
-            "back".to_string() // default
-        };
-
-        // Parse FOV: "FOV 62.0°" or "FOV 120.0°"
-        let fov_degrees = extract_fov(&rest);
-
-        // Parse resolution: "1920x1080" pattern
-        let resolution = extract_resolution(&rest);
-
-        // Parse zoom support: "zoom: 0.5x-2.0x" or "zoom 1x-3x"
+        let fov_degrees = extract_fov(rest);
+        let resolution = extract_resolution(rest);
         let supports_zoom = rest.to_lowercase().contains("zoom");
 
-        let lens = classify_camera(&rest, &facing, fov_degrees);
-        let display_name = build_display_name(&facing, &lens, &rest);
+        let lens = classify_camera(rest, facing, fov_degrees);
+        let display_name = build_display_name(facing, &lens, rest, fov_degrees.is_some());
 
         cameras.push(CameraInfo {
             id,
-            facing,
+            facing: facing.to_string(),
             lens,
             display_name,
             fov_degrees,
@@ -445,41 +453,50 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_basic_cameras() {
-        let text = r#"
-Camera 0: back camera, FOV 62.0°, 1920x1080
-Camera 1: front camera, FOV 78.0°, 1280x720
-Camera 2: back camera, FOV 120.0°, 1920x1080
-Camera 3: back camera, FOV 23.0°, 4000x3000
+    fn test_parse_real_list_format() {
+        // Real scrcpy 5.0.1 output shape (LogUtils.buildCameraListMessage):
+        // camera lines have no colon; INFO/push/device lines do and must be
+        // ignored — the old parser turned those junk lines into bogus
+        // "cameras" and skipped the real ones.
+        let text = r#"scrcpy 5.0.1 <https://github.com/Genymobile/scrcpy>
+INFO: ADB device found:
+INFO: --> (usb) c5161406 device CPH2655
+/usr/share/scrcpy/scrcpy-server: 1 file pushed, 0 skipped. 229.6 MB/s (733930 bytes in 0.003s)
+[server] INFO: Device: [OPPO] CPH2655 (Android 17)
+[server] INFO: List of cameras:
+    --camera-id=0    (back, 4608x3456, fps=[10, 15, 28, 30])
+    --camera-id=1    (front, 3264x2448, fps=[15, 30])
+    --camera-id=2    (back, 4000x3000, fps=[15, 30], zoom-range=1.0x-4.0x)
 "#;
         let cams = parse_camera_list(text);
-        assert_eq!(cams.len(), 4);
+        assert_eq!(cams.len(), 3);
 
         assert_eq!(cams[0].id, "0");
         assert_eq!(cams[0].facing, "back");
-        assert!(matches!(cams[0].lens, LensType::Wide));
-        assert_eq!(cams[0].fov_degrees, Some(62.0));
-        assert_eq!(cams[0].resolution, Some("1920x1080".to_string()));
+        assert_eq!(cams[0].resolution, Some("4608x3456".to_string()));
+        assert!(!cams[0].supports_zoom);
 
         assert_eq!(cams[1].id, "1");
         assert!(matches!(cams[1].lens, LensType::Front));
 
         assert_eq!(cams[2].id, "2");
-        assert!(matches!(cams[2].lens, LensType::UltraWide));
-        assert_eq!(cams[2].fov_degrees, Some(120.0));
-
-        assert_eq!(cams[3].id, "3");
-        assert!(matches!(cams[3].lens, LensType::Telephoto));
-        assert_eq!(cams[3].fov_degrees, Some(23.0));
+        assert!(cams[2].supports_zoom);
+        assert_eq!(cams[2].resolution, Some("4000x3000".to_string()));
     }
 
     #[test]
-    fn test_parse_telephoto_keyword() {
-        let text = "Camera 2: back (telephoto) camera, FOV 19.0°, 1080x1920";
-        let cams = parse_camera_list(text);
-        assert_eq!(cams.len(), 1);
-        assert!(matches!(cams[0].lens, LensType::Telephoto));
-        assert_eq!(cams[0].fov_degrees, Some(19.0));
+    fn test_display_name_without_evidence_has_no_lens_claim() {
+        // scrcpy reports no lens keywords and no FOV: claiming "Wide" for
+        // every back camera was the mislabeling.
+        let cams = parse_camera_list("    --camera-id=0    (back, 4608x3456, fps=[30])");
+        assert_eq!(cams[0].display_name, "Back Camera");
+
+        let cams = parse_camera_list("    --camera-id=1    (front, 3264x2448, fps=[30])");
+        assert_eq!(cams[0].display_name, "Front Camera");
+
+        // A description that does carry a keyword still gets the qualifier.
+        let cams = parse_camera_list("    --camera-id=2    (back, ultrawide, 4000x3000)");
+        assert_eq!(cams[0].display_name, "Back Camera (Ultra-Wide)");
     }
 
     #[test]
@@ -543,8 +560,27 @@ Camera 3: back camera, FOV 23.0°, 4000x3000
         };
         assert_eq!(
             cam.picker_label(),
-            "📷 Back Camera (Wide) — 1920x1080 (62°) 🔍"
+            "📷 Back Camera (Wide) — ID 0 — 1920x1080 (62°) 🔍"
         );
+    }
+
+    #[test]
+    fn test_camera_id_and_facing_are_mutually_exclusive() {
+        // scrcpy rejects "--camera-id" together with "--camera-facing"
+        // ("Cannot specify both --camera-id and --camera-facing").
+        let mut config = super::super::config::Config::default();
+        config.video_source = super::super::config::VideoSource::Camera;
+        config.camera_facing = super::super::config::CameraFacing::Back;
+
+        config.camera_id = String::new();
+        let args = build_scrcpy_args(&config, None);
+        assert!(args.iter().any(|a| a == "--camera-facing"));
+        assert!(!args.iter().any(|a| a == "--camera-id"));
+
+        config.camera_id = "2".to_string();
+        let args = build_scrcpy_args(&config, None);
+        assert!(args.iter().any(|a| a == "--camera-id"));
+        assert!(!args.iter().any(|a| a == "--camera-facing"));
     }
 
     #[test]

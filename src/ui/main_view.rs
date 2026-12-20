@@ -250,7 +250,7 @@ impl App {
             self.camera_detail = format!(
                 "{} {}  —  ID: {}  ·  {spec_text}",
                 cam.lens.icon(),
-                cam.lens.display_name(),
+                cam.display_name,
                 cam.id
             );
         } else if !self.cameras.is_empty() {
