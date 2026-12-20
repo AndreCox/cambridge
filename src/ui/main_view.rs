@@ -125,14 +125,16 @@ impl App {
             self.devices = devices;
             self.cameras.clear();
             self.camera_detail.clear();
-            // Keep a valid selection if the serial survived the refresh.
+            // Keep a valid selection if the serial survived the refresh;
+            // otherwise fall back to the first device so the dropdown
+            // highlight matches state and Start is immediately usable.
             let still_connected = self
                 .selected_device
                 .as_ref()
                 .map(|sel| self.devices.iter().any(|d| &d.serial == sel))
                 .unwrap_or(false);
             if !still_connected {
-                self.selected_device = None;
+                self.selected_device = self.devices.first().map(|d| d.serial.clone());
             }
             self.camera_combo_dirty = true;
             self.device_combo_dirty = true;
@@ -195,7 +197,12 @@ impl App {
             self.camera_detail = String::new();
         } else {
             self.status = format!("Found {} camera(s)", self.cameras.len());
-            if let Some(first) = self.cameras.first() {
+            // Keep camera_id valid against the freshly detected list: a
+            // stale or empty id either mismatches the highlighted combo
+            // entry or overrides --camera-facing in the scrcpy args.
+            let id_valid = self.cameras.iter().any(|c| c.id == self.config.camera_id);
+            if !id_valid && let Some(first) = self.cameras.first() {
+                self.config.camera_id = first.id.clone();
                 self.config.camera_facing = match first.facing.as_str() {
                     "front" => CameraFacing::Front,
                     "external" => CameraFacing::External,
@@ -258,8 +265,11 @@ impl App {
         if let Some(dev) = self.devices.get(index) {
             self.selected_device = Some(dev.serial.clone());
             self.error = None;
+            // Camera ids are device-specific: drop the previous phone's
+            // id so it can't leak into scrcpy args for the new one.
             self.cameras.clear();
             self.camera_detail.clear();
+            self.config.camera_id = String::new();
             self.camera_combo_dirty = true;
         }
     }
@@ -308,13 +318,13 @@ impl App {
             _ => CameraFacing::External,
         };
         self.config.camera_facing = facing.clone();
-        // Also auto-set camera_id if there's a matching camera
+        // Keep camera_id consistent with the facing choice: adopt the
+        // first matching detected camera, or clear a stale id so it can't
+        // override --camera-facing in the scrcpy args.
         let facing_str = format!("{facing}").to_lowercase();
-        for cam in &self.cameras {
-            if cam.facing == facing_str {
-                self.config.camera_id = cam.id.clone();
-                break;
-            }
+        match self.cameras.iter().find(|c| c.facing == facing_str) {
+            Some(cam) => self.config.camera_id = cam.id.clone(),
+            None => self.config.camera_id = String::new(),
         }
         self.settings_dirty = true;
     }
@@ -328,10 +338,9 @@ impl App {
     }
 
     pub(crate) fn select_resolution(&mut self, index: i32) {
-        if index < 0 {
+        let Some(res) = Resolution::all().get(index as usize).copied() else {
             return;
-        }
-        let res = Resolution::all()[index as usize];
+        };
         self.config.resolution = res;
         if res != Resolution::Custom {
             let (w, h) = res.dimensions();
@@ -343,10 +352,9 @@ impl App {
     }
 
     pub(crate) fn select_fps_preset(&mut self, index: i32) {
-        if index < 0 {
+        let Some(fps) = FpsPreset::all().get(index as usize).copied() else {
             return;
-        }
-        let fps = FpsPreset::all()[index as usize];
+        };
         self.config.fps_preset = fps;
         if fps != FpsPreset::Custom {
             self.config.custom_fps = fps.value();
@@ -968,4 +976,135 @@ pub(crate) fn rebuild_combobox(
 pub(crate) fn sync_all(app: &App, h: &mut MainHandles, s: &mut SettingsHandles) {
     sync_ui(app, h);
     sync_settings(app, s);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cam(id: &str, facing: &str) -> scrcpy::CameraInfo {
+        scrcpy::CameraInfo {
+            id: id.to_string(),
+            facing: facing.to_string(),
+            lens: scrcpy::LensType::Wide,
+            display_name: format!("{facing} camera"),
+            fov_degrees: None,
+            resolution: None,
+            supports_zoom: false,
+        }
+    }
+
+    fn dev(serial: &str) -> device::AdbDevice {
+        device::AdbDevice {
+            serial: serial.to_string(),
+            model: "Pixel".to_string(),
+            android_version: "14".to_string(),
+            screen_resolution: "1080x2400".to_string(),
+            supported_fps: vec![30, 60],
+            status: "device".to_string(),
+        }
+    }
+
+    /// Feed a device listing through poll() as the background thread would.
+    fn poll_devices(app: &mut App, devices: Vec<device::AdbDevice>) {
+        let (tx, rx) = mpsc::channel();
+        tx.send(devices).unwrap();
+        app.devices_rx = Some(rx);
+        app.poll();
+    }
+
+    #[test]
+    fn device_listing_auto_selects_first_device() {
+        let mut app = App::default();
+        app.selected_device = None;
+        poll_devices(&mut app, vec![dev("aaa"), dev("bbb")]);
+        // The dropdown highlights the first device AND state matches it,
+        // so Start Streaming is immediately usable.
+        assert_eq!(app.selected_device.as_deref(), Some("aaa"));
+    }
+
+    #[test]
+    fn device_listing_keeps_surviving_selection() {
+        let mut app = App::default();
+        app.selected_device = Some("bbb".to_string());
+        poll_devices(&mut app, vec![dev("aaa"), dev("bbb")]);
+        assert_eq!(app.selected_device.as_deref(), Some("bbb"));
+    }
+
+    #[test]
+    fn device_listing_unplug_clears_selection() {
+        let mut app = App::default();
+        app.selected_device = Some("aaa".to_string());
+        poll_devices(&mut app, vec![]);
+        assert_eq!(app.selected_device, None);
+    }
+
+    #[test]
+    fn select_device_clears_camera_id() {
+        let mut app = App::default();
+        app.devices = vec![dev("aaa")];
+        app.config.camera_id = "0".to_string();
+        app.select_device(0);
+        assert_eq!(app.selected_device.as_deref(), Some("aaa"));
+        // Camera ids are device-specific; the old phone's id must not
+        // leak into scrcpy args for the new one.
+        assert_eq!(app.config.camera_id, "");
+    }
+
+    #[test]
+    fn select_facing_clears_unmatched_camera_id() {
+        let mut app = App::default();
+        app.cameras = vec![cam("0", "front")];
+        app.config.camera_id = "2".to_string();
+        app.select_facing(1); // Back — no back camera detected
+        assert_eq!(app.config.camera_facing, CameraFacing::Back);
+        // A stale id would override --camera-facing in the scrcpy args.
+        assert_eq!(app.config.camera_id, "");
+    }
+
+    #[test]
+    fn select_facing_adopts_matching_camera_id() {
+        let mut app = App::default();
+        app.cameras = vec![cam("0", "front"), cam("2", "back")];
+        app.config.camera_id = String::new();
+        app.select_facing(1); // Back
+        assert_eq!(app.config.camera_id, "2");
+    }
+
+    #[test]
+    fn apply_cameras_syncs_stale_camera_id() {
+        let mut app = App::default();
+        app.config.camera_id = "9".to_string();
+        app.apply_cameras(vec![cam("0", "front"), cam("2", "back")]);
+        // Stale id replaced by the first detected camera, facing with it.
+        assert_eq!(app.config.camera_id, "0");
+        assert_eq!(app.config.camera_facing, CameraFacing::Front);
+    }
+
+    #[test]
+    fn apply_cameras_keeps_valid_camera_id() {
+        let mut app = App::default();
+        app.config.camera_id = "2".to_string();
+        app.apply_cameras(vec![cam("0", "front"), cam("2", "back")]);
+        // A valid user pick survives re-detection.
+        assert_eq!(app.config.camera_id, "2");
+    }
+
+    #[test]
+    fn preset_selection_is_bounds_safe() {
+        let mut app = App::default();
+        let res_before = app.config.resolution;
+        let fps_before = app.config.fps_preset;
+        app.select_resolution(-1);
+        app.select_resolution(99);
+        app.select_fps_preset(-5);
+        app.select_fps_preset(99);
+        assert_eq!(app.config.resolution, res_before);
+        assert_eq!(app.config.fps_preset, fps_before);
+        // Valid indices still work.
+        app.select_resolution(2);
+        app.select_fps_preset(2);
+        assert_eq!(app.config.resolution, Resolution::R1080p);
+        assert_eq!(app.config.fps_preset, FpsPreset::Fps60);
+    }
 }

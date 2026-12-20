@@ -4,7 +4,7 @@ CamBridge: Android phone → virtual webcam GUI, built with Rust + libui 0.4 (na
 
 ## Commands
 
-- `cargo test` — 12 unit tests in `src/core/scrcpy.rs` (arg building + camera parsing) and `src/core/device.rs` (ADB output parsing). Fast, no hardware needed.
+- `cargo test` — 21 unit tests: `src/core/scrcpy.rs` (arg building + camera parsing), `src/core/device.rs` (ADB output parsing), and `src/ui/main_view.rs` (App selection state machine — device/camera/preset selection logic is pure Rust, testable headlessly). Fast, no hardware needed.
 - `cargo run` — launches the libui GUI; requires a display. On Wayland, force X11 for inspectability: `GDK_BACKEND=x11`.
 - `cargo clippy` — tree is clippy-clean. `cargo fmt` — tree is rustfmt-conformant (edition 2024); use `rustfmt --edition 2024 <file>` (plain `rustfmt` defaults to edition 2015 and produces wrong output).
 - First build compiles the vendored libui-ng C library via CMake-style `cc` build (minutes); needs `cmake`, `gcc`, and GTK3 dev headers on Linux (`sudo dnf install cmake gcc gtk3-devel`).
@@ -27,5 +27,6 @@ CamBridge: Android phone → virtual webcam GUI, built with Rust + libui 0.4 (na
 - `Config::load()` silently returns defaults on missing file *or* parse error — a corrupted `~/.config/cambridge/config.json` (the persisted config, not a repo file) yields silent default behavior.
 - Install behavior lives in `main.rs` helpers (`gui_unit_text` / `activate_unit_text` / `udev_rules_text`) with a resolved binary path via `std::env::current_exe()`. Repo-root `cambridge.service`, `cambridge-activate.service`, and `99-cambridge.rules` are templates only and can drift from the embedded strings. udev uses `SYSTEMD_USER_WANTS` (requires systemd ≥ 243); the Settings "Auto-activate" toggle installs/removes rules via `pkexec` (root prompt).
 - `--auto-activate` streams headlessly (scrcpy exit code 2 = device disconnect), so the `cambridge-activate.service` unit can `Restart=on-failure`. Manual testing with a phone connected: it exits 1 when `/dev/video10` doesn't exist.
-- UI code (libui) can't be tested headlessly; hardware features need a connected phone over ADB with the v4l2loopback module loaded. For manual GUI checks: `DISPLAY=:0 GDK_BACKEND=x11` then `wmctrl -l` to find the window; `import -window <id>` captures the window (Xwayland buffers can go stale — click/keyboard then re-capture).
+- libui widgets can't be tested headlessly; hardware features need a connected phone over ADB with the v4l2loopback module loaded. The `App` state machine in `main_view.rs` is plain Rust (no widget types) and IS covered by headless tests — keep selection logic there, not in widget callbacks. For manual GUI checks: `DISPLAY=:0 GDK_BACKEND=x11` then `wmctrl -l` to find the window; `import -window <id>` captures the window (Xwayland buffers can go stale — click/keyboard then re-capture).
+- Combobox highlights must always match `App` state or Start/streaming misbehaves: `poll()` auto-selects the first device when the selection is invalid, and `apply_cameras()`/`select_facing()`/`select_device()` keep `camera_id` valid (a stale id overrides `--camera-facing` in scrcpy args, and ids are device-specific).
 - Emoji icons in `scrcpy.rs` lens labels and in UI button/group labels are intentional UI strings; keep them in any new picker labels.
