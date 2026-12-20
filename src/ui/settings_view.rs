@@ -1,392 +1,429 @@
-use iced::widget::{
-    button, column, container, pick_list, row, text, text_input, toggler, Space,
-};
-use iced::{Alignment, Color, Element, Length, Padding, Theme};
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
-use crate::core::config::{
-    CameraFacing, Config, FpsPreset, Resolution, VideoSource,
-};
+use libui::controls::*;
+use libui::prelude::*;
 
-// ─── Color palette ───────────────────────────────────────────────────
-const SURFACE: Color = Color::from_rgb8(30, 32, 40);
-const CARD_BG: Color = Color::from_rgb8(36, 39, 50);
-const ACCENT: Color = Color::from_rgb8(80, 160, 255);
-const TEXT_PRIMARY: Color = Color::from_rgb8(220, 225, 240);
-const TEXT_SECONDARY: Color = Color::from_rgb8(140, 148, 170);
-const TEXT_MUTED: Color = Color::from_rgb8(90, 98, 120);
-const BORDER_COLOR: Color = Color::from_rgb8(54, 58, 74);
-const DANGER: Color = Color::from_rgb8(220, 70, 70);
+use crate::core::config::{CameraFacing, FpsPreset, Resolution, VideoSource};
 
-#[derive(Debug, Clone)]
-pub enum Message {
-    ScrcpyPathChanged(String),
-    V4l2DeviceChanged(String),
-    VideoSourceChanged(VideoSource),
-    CameraFacingChanged(CameraFacing),
-    CameraIdChanged(String),
-    ResolutionChanged(Resolution),
-    CustomWidthChanged(String),
-    CustomHeightChanged(String),
-    FpsPresetChanged(FpsPreset),
-    CustomFpsChanged(String),
-    BitrateChanged(String),
-    ToggleAutostart(bool),
-    ToggleAutoActivate(bool),
-    ToggleScreenOff(bool),
-    ToggleOverlay(bool),
-    TogglePreview(bool),
-    SaveConfig,
-    ResetDefaults,
+use super::main_view::{App, rebuild_combobox};
+
+/// Widget handles for the settings page. Entries and spinboxes are only
+/// written when the page is built or reset, so we never clobber in-flight
+/// typing; combos/checkboxes/visibility reconcile every tick.
+pub(crate) struct SettingsHandles {
+    suppress: Rc<Cell<bool>>,
+    camera_rows: VerticalBox,
+    custom_size_rows: VerticalBox,
+    custom_fps_rows: VerticalBox,
+    source_combo: Combobox,
+    facing_combo: Combobox,
+    res_combo: Combobox,
+    fps_combo: Combobox,
+    width_spin: Spinbox,
+    height_spin: Spinbox,
+    custom_fps_spin: Spinbox,
+    bitrate_spin: Spinbox,
+    autostart_cb: Checkbox,
+    autoactivate_cb: Checkbox,
+    screenoff_cb: Checkbox,
+    overlay_cb: Checkbox,
+    preview_cb: Checkbox,
+    status_label: Label,
+    scrcpy_entry: Entry,
+    v4l2_entry: Entry,
+    camera_id_entry: Entry,
 }
 
-pub fn update(
-    config: &mut Config,
-    message: Message,
-) -> iced::Task<crate::ui::main_view::Message> {
-    match message {
-        Message::ScrcpyPathChanged(val) => config.scrcpy_path = val,
-        Message::V4l2DeviceChanged(val) => config.v4l2_device = val,
-        Message::VideoSourceChanged(val) => config.video_source = val,
-        Message::CameraFacingChanged(val) => config.camera_facing = val,
-        Message::CameraIdChanged(val) => config.camera_id = val,
-        Message::ResolutionChanged(val) => {
-            config.resolution = val;
-            if val != Resolution::Custom {
-                let (w, h) = val.dimensions();
-                config.custom_width = w;
-                config.custom_height = h;
-            }
-        }
-        Message::CustomWidthChanged(val) => {
-            if let Ok(v) = val.parse::<u32>() {
-                config.custom_width = v;
-            }
-        }
-        Message::CustomHeightChanged(val) => {
-            if let Ok(v) = val.parse::<u32>() {
-                config.custom_height = v;
-            }
-        }
-        Message::FpsPresetChanged(val) => {
-            config.fps_preset = val;
-            if val != FpsPreset::Custom {
-                config.custom_fps = val.value();
-            }
-        }
-        Message::CustomFpsChanged(val) => {
-            if let Ok(v) = val.parse::<u32>() {
-                config.custom_fps = v;
-            }
-        }
-        Message::BitrateChanged(val) => {
-            if let Ok(v) = val.parse::<u32>() {
-                config.bitrate = v;
-            }
-        }
-        Message::ToggleAutostart(val) => config.autostart = val,
-        Message::ToggleAutoActivate(val) => config.auto_activate_on_plug = val,
-        Message::ToggleScreenOff(val) => config.screen_off = val,
-        Message::ToggleOverlay(val) => config.show_overlay = val,
-        Message::TogglePreview(val) => config.show_preview = val,
-        Message::SaveConfig => {
-            let _ = config.save();
-        }
-        Message::ResetDefaults => *config = Config::default(),
+pub(crate) fn build(ui: &UI, app: &Rc<RefCell<App>>) -> (Control, SettingsHandles) {
+    let suppress = Rc::new(Cell::new(true));
+
+    let mut form = Form::new();
+    form.set_padded(true);
+
+    // ── Paths ──
+    let mut scrcpy_entry = Entry::new();
+    {
+        let app = app.clone();
+        scrcpy_entry.on_changed(move |v| {
+            app.borrow_mut().set_scrcpy_path(v);
+        });
     }
-    iced::Task::none()
+    form.append(
+        "scrcpy binary",
+        scrcpy_entry.clone(),
+        LayoutStrategy::Compact,
+    );
+
+    let mut v4l2_entry = Entry::new();
+    {
+        let app = app.clone();
+        v4l2_entry.on_changed(move |v| {
+            app.borrow_mut().set_v4l2_device(v);
+        });
+    }
+    form.append("v4l2 device", v4l2_entry.clone(), LayoutStrategy::Compact);
+
+    // ── Video source ──
+    let mut source_combo = Combobox::new();
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        source_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_video_source(index);
+        });
+    }
+    form.append(
+        "Video Source",
+        source_combo.clone(),
+        LayoutStrategy::Compact,
+    );
+
+    // Camera-facing rows, only shown while source == Camera
+    let mut facing_combo = Combobox::new();
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        facing_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_facing(index);
+        });
+    }
+    let mut camera_id_entry = Entry::new();
+    {
+        let app = app.clone();
+        camera_id_entry.on_changed(move |v| {
+            app.borrow_mut().set_camera_id(v);
+        });
+    }
+    let mut camera_inner = Form::new();
+    camera_inner.set_padded(true);
+    camera_inner.append("Facing", facing_combo.clone(), LayoutStrategy::Compact);
+    camera_inner.append(
+        "Camera ID",
+        camera_id_entry.clone(),
+        LayoutStrategy::Compact,
+    );
+    let mut camera_rows = VerticalBox::new();
+    camera_rows.set_padded(true);
+    camera_rows.append(camera_inner, LayoutStrategy::Stretchy);
+    form.append("Camera", camera_rows.clone(), LayoutStrategy::Compact);
+
+    // ── Resolution ──
+    let mut res_combo = Combobox::new();
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        res_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_resolution(index);
+        });
+    }
+    form.append("Resolution", res_combo.clone(), LayoutStrategy::Compact);
+
+    // Custom-size rows, only shown while resolution == Custom
+    let mut width_spin = Spinbox::new(1, 8192);
+    {
+        let app = app.clone();
+        width_spin.on_changed(move |v| {
+            app.borrow_mut().set_width(v);
+        });
+    }
+    let mut height_spin = Spinbox::new(1, 8192);
+    {
+        let app = app.clone();
+        height_spin.on_changed(move |v| {
+            app.borrow_mut().set_height(v);
+        });
+    }
+    let mut size_inner = Form::new();
+    size_inner.set_padded(true);
+    size_inner.append("Width", width_spin.clone(), LayoutStrategy::Compact);
+    size_inner.append("Height", height_spin.clone(), LayoutStrategy::Compact);
+    let mut custom_size_rows = VerticalBox::new();
+    custom_size_rows.set_padded(true);
+    custom_size_rows.append(size_inner, LayoutStrategy::Stretchy);
+    form.append(
+        "Custom Size",
+        custom_size_rows.clone(),
+        LayoutStrategy::Compact,
+    );
+
+    // ── Frame rate ──
+    let mut fps_combo = Combobox::new();
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        fps_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_fps_preset(index);
+        });
+    }
+    form.append("Frame Rate", fps_combo.clone(), LayoutStrategy::Compact);
+
+    // Custom-FPS rows, only shown while fps preset == Custom
+    let mut custom_fps_spin = Spinbox::new(1, 240);
+    {
+        let app = app.clone();
+        custom_fps_spin.on_changed(move |v| {
+            app.borrow_mut().set_fps(v);
+        });
+    }
+    let mut fps_inner = Form::new();
+    fps_inner.set_padded(true);
+    fps_inner.append("FPS", custom_fps_spin.clone(), LayoutStrategy::Compact);
+    let mut custom_fps_rows = VerticalBox::new();
+    custom_fps_rows.set_padded(true);
+    custom_fps_rows.append(fps_inner, LayoutStrategy::Stretchy);
+    form.append(
+        "Custom FPS",
+        custom_fps_rows.clone(),
+        LayoutStrategy::Compact,
+    );
+
+    // ── Bitrate ──
+    let mut bitrate_spin = Spinbox::new(1, 200);
+    {
+        let app = app.clone();
+        bitrate_spin.on_changed(move |v| {
+            app.borrow_mut().set_bitrate_i32(v);
+        });
+    }
+    form.append(
+        "Bitrate (Mbps)",
+        bitrate_spin.clone(),
+        LayoutStrategy::Compact,
+    );
+
+    // ── Behavior toggles ──
+    let mut autostart_cb = Checkbox::new("Start on login");
+    let mut autoactivate_cb = Checkbox::new("Auto-activate on plug-in");
+    let mut screenoff_cb = Checkbox::new("Screen off while streaming");
+    let mut overlay_cb = Checkbox::new("Show device overlay");
+    let mut preview_cb = Checkbox::new("Show live preview");
+    {
+        let app = app.clone();
+        autostart_cb.on_toggled(ui, move |v| {
+            app.borrow_mut().toggle_autostart(v);
+        });
+    }
+    {
+        let app = app.clone();
+        autoactivate_cb.on_toggled(ui, move |v| {
+            app.borrow_mut().toggle_auto_activate(v);
+        });
+    }
+    {
+        let app = app.clone();
+        screenoff_cb.on_toggled(ui, move |v| {
+            app.borrow_mut().set_screen_off(v);
+        });
+    }
+    {
+        let app = app.clone();
+        overlay_cb.on_toggled(ui, move |v| {
+            app.borrow_mut().set_overlay(v);
+        });
+    }
+    {
+        let app = app.clone();
+        preview_cb.on_toggled(ui, move |v| {
+            app.borrow_mut().set_preview(v);
+        });
+    }
+
+    let status_label = Label::new("");
+    let mut save_btn = Button::new("Save Configuration");
+    let mut reset_btn = Button::new("Reset Defaults");
+
+    // Save/Reset capture the swag of settings handles so they can apply
+    // immediately (including writing entries, which tick never touches).
+    let save_app = app.clone();
+    let mut save_status = status_label.clone();
+    save_btn.on_clicked(move |_| {
+        save_app.borrow_mut().save_config();
+        let msg = save_app.borrow().status.clone();
+        save_status.set_text(&msg);
+    });
+
+    let reset_app = app.clone();
+    let mut reset_ctrl = SettingsHandles {
+        suppress: suppress.clone(),
+        camera_rows: camera_rows.clone(),
+        custom_size_rows: custom_size_rows.clone(),
+        custom_fps_rows: custom_fps_rows.clone(),
+        source_combo: source_combo.clone(),
+        facing_combo: facing_combo.clone(),
+        res_combo: res_combo.clone(),
+        fps_combo: fps_combo.clone(),
+        width_spin: width_spin.clone(),
+        height_spin: height_spin.clone(),
+        custom_fps_spin: custom_fps_spin.clone(),
+        bitrate_spin: bitrate_spin.clone(),
+        autostart_cb: autostart_cb.clone(),
+        autoactivate_cb: autoactivate_cb.clone(),
+        screenoff_cb: screenoff_cb.clone(),
+        overlay_cb: overlay_cb.clone(),
+        preview_cb: preview_cb.clone(),
+        status_label: status_label.clone(),
+        scrcpy_entry: scrcpy_entry.clone(),
+        v4l2_entry: v4l2_entry.clone(),
+        camera_id_entry: camera_id_entry.clone(),
+    };
+    let mut reset_status = status_label.clone();
+    reset_btn.on_clicked(move |_| {
+        reset_app.borrow_mut().reset_defaults();
+        {
+            let app_guard = reset_app.borrow();
+            apply_all(&app_guard, &mut reset_ctrl);
+        }
+        reset_app.borrow_mut().clear_dirty_flags();
+        reset_status.set_text("Defaults restored");
+    });
+
+    let mut behavior_box = VerticalBox::new();
+    behavior_box.set_padded(true);
+    behavior_box.append(autostart_cb.clone(), LayoutStrategy::Compact);
+    behavior_box.append(autoactivate_cb.clone(), LayoutStrategy::Compact);
+    behavior_box.append(screenoff_cb.clone(), LayoutStrategy::Compact);
+    behavior_box.append(overlay_cb.clone(), LayoutStrategy::Compact);
+    behavior_box.append(preview_cb.clone(), LayoutStrategy::Compact);
+    {
+        let mut row = HorizontalBox::new();
+        row.set_padded(true);
+        row.append(save_btn, LayoutStrategy::Compact);
+        row.append(reset_btn, LayoutStrategy::Compact);
+        behavior_box.append(row, LayoutStrategy::Compact);
+    }
+    behavior_box.append(status_label.clone(), LayoutStrategy::Compact);
+    form.append("", behavior_box, LayoutStrategy::Compact);
+
+    let handles = SettingsHandles {
+        suppress,
+        camera_rows,
+        custom_size_rows,
+        custom_fps_rows,
+        source_combo,
+        facing_combo,
+        res_combo,
+        fps_combo,
+        width_spin,
+        height_spin,
+        custom_fps_spin,
+        bitrate_spin,
+        autostart_cb,
+        autoactivate_cb,
+        screenoff_cb,
+        overlay_cb,
+        preview_cb,
+        status_label,
+        scrcpy_entry,
+        v4l2_entry,
+        camera_id_entry,
+    };
+
+    let mut page = VerticalBox::new();
+    page.set_padded(true);
+    // Leave room below the form for the rest of the window.
+    page.append(form, LayoutStrategy::Stretchy);
+
+    (page.into(), handles)
 }
 
-pub fn view(config: &Config) -> Element<'_, Message> {
-    let content = column![
-        text("Settings")
-            .size(26)
-            .style(|_t| text::Style { color: Some(TEXT_PRIMARY), ..Default::default() }),
-        Space::new().height(20),
-        // ── Paths section ──
-        section_header("Paths"),
-        Space::new().height(8),
-        row![
-            text("scrcpy binary:")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            text_input("search PATH", &config.scrcpy_path)
-                .on_input(Message::ScrcpyPathChanged)
-                .width(Length::Fixed(280.0))
-                .style(|_t: &Theme, _s| text_input::Style {
-                    background: CARD_BG.into(),
-                    border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                    icon: TEXT_MUTED,
-                    placeholder: TEXT_MUTED,
-                    value: TEXT_PRIMARY,
-                    selection: ACCENT,
-                }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        Space::new().height(8),
-        row![
-            text("v4l2 device:")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            text_input("/dev/video10", &config.v4l2_device)
-                .on_input(Message::V4l2DeviceChanged)
-                .width(Length::Fixed(280.0))
-                .style(|_t: &Theme, _s| text_input::Style {
-                    background: CARD_BG.into(),
-                    border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                    icon: TEXT_MUTED,
-                    placeholder: TEXT_MUTED,
-                    value: TEXT_PRIMARY,
-                    selection: ACCENT,
-                }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        Space::new().height(24),
-        // ── Video source section ──
-        section_header("Video Source"),
-        Space::new().height(8),
-        row![
-            text("Source:")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            pick_list(
-                [VideoSource::Camera, VideoSource::Display],
-                Some(config.video_source.clone()),
-                Message::VideoSourceChanged
-            )
-            .width(Length::Fixed(280.0)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        // Camera-facing shown only when source is Camera
-        if config.video_source == VideoSource::Camera {
-            column![
-                Space::new().height(8),
-                row![
-                    text("Camera:")
-                        .width(Length::Fixed(140.0))
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    pick_list(
-                        [CameraFacing::Front, CameraFacing::Back, CameraFacing::External],
-                        Some(config.camera_facing.clone()),
-                        Message::CameraFacingChanged
-                    )
-                    .width(Length::Fixed(280.0)),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-                Space::new().height(8),
-                row![
-                    text("Camera ID:")
-                        .width(Length::Fixed(140.0))
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    text_input("auto-select", &config.camera_id)
-                        .on_input(Message::CameraIdChanged)
-                        .width(Length::Fixed(280.0))
-                        .style(|_t: &Theme, _s| text_input::Style {
-                            background: CARD_BG.into(),
-                            border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                            icon: TEXT_MUTED,
-                            placeholder: TEXT_MUTED,
-                            value: TEXT_PRIMARY,
-                            selection: ACCENT,
-                        }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-        } else {
-            column![]
-        },
-        Space::new().height(24),
-        // ── Video settings ──
-        section_header("Video"),
-        Space::new().height(8),
-        row![
-            text("Resolution:")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            pick_list(
-                Resolution::all().to_vec(),
-                Some(config.resolution),
-                Message::ResolutionChanged
-            )
-            .width(Length::Fixed(280.0)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        if config.resolution == Resolution::Custom {
-            column![
-                Space::new().height(8),
-                row![
-                    text("  Width:")
-                        .width(Length::Fixed(140.0))
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    text_input("1280", &format!("{}", config.custom_width))
-                        .on_input(Message::CustomWidthChanged)
-                        .width(Length::Fixed(120.0))
-                        .style(|_t: &Theme, _s| text_input::Style {
-                            background: CARD_BG.into(),
-                            border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                            icon: TEXT_MUTED,
-                            placeholder: TEXT_MUTED,
-                            value: TEXT_PRIMARY,
-                            selection: ACCENT,
-                        }),
-                    text("Height:")
-                        .width(Length::Fixed(50.0))
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    text_input("720", &format!("{}", config.custom_height))
-                        .on_input(Message::CustomHeightChanged)
-                        .width(Length::Fixed(120.0))
-                        .style(|_t: &Theme, _s| text_input::Style {
-                            background: CARD_BG.into(),
-                            border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                            icon: TEXT_MUTED,
-                            placeholder: TEXT_MUTED,
-                            value: TEXT_PRIMARY,
-                            selection: ACCENT,
-                        }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-        } else {
-            column![]
-        },
-        Space::new().height(8),
-        row![
-            text("Frame Rate:")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            pick_list(
-                FpsPreset::all().to_vec(),
-                Some(config.fps_preset),
-                Message::FpsPresetChanged
-            )
-            .width(Length::Fixed(280.0)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        if config.fps_preset == FpsPreset::Custom {
-            column![
-                Space::new().height(8),
-                row![
-                    text("  Custom FPS:")
-                        .width(Length::Fixed(140.0))
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    text_input("30", &format!("{}", config.custom_fps))
-                        .on_input(Message::CustomFpsChanged)
-                        .width(Length::Fixed(120.0))
-                        .style(|_t: &Theme, _s| text_input::Style {
-                            background: CARD_BG.into(),
-                            border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                            icon: TEXT_MUTED,
-                            placeholder: TEXT_MUTED,
-                            value: TEXT_PRIMARY,
-                            selection: ACCENT,
-                        }),
-                ]
-                .spacing(10)
-                .align_y(Alignment::Center),
-            ]
-        } else {
-            column![]
-        },
-        Space::new().height(8),
-        row![
-            text("Bitrate (Mbps):")
-                .width(Length::Fixed(140.0))
-                .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-            text_input("8", &format!("{}", config.bitrate))
-                .on_input(Message::BitrateChanged)
-                .width(Length::Fixed(120.0))
-                .style(|_t: &Theme, _s| text_input::Style {
-                    background: CARD_BG.into(),
-                    border: iced::Border { color: BORDER_COLOR, width: 1.0, radius: 6.0.into() },
-                    icon: TEXT_MUTED,
-                    placeholder: TEXT_MUTED,
-                    value: TEXT_PRIMARY,
-                    selection: ACCENT,
-                }),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center),
-        Space::new().height(24),
-        // ── Behavior ──
-        section_header("Behavior"),
-        Space::new().height(8),
-        toggle_row("Start on login", config.autostart, Message::ToggleAutostart),
-        toggle_row("Auto-activate on plug-in", config.auto_activate_on_plug, Message::ToggleAutoActivate),
-        toggle_row("Screen off while streaming", config.screen_off, Message::ToggleScreenOff),
-        toggle_row("Show device overlay", config.show_overlay, Message::ToggleOverlay),
-        toggle_row("Show live preview", config.show_preview, Message::TogglePreview),
-        Space::new().height(30),
-        // ── Buttons ──
-        row![
-            styled_button("Save Configuration", ACCENT, Message::SaveConfig),
-            Space::new().width(12),
-            styled_button("Reset Defaults", DANGER, Message::ResetDefaults),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center),
-    ]
-    .spacing(2)
-    .padding(Padding::new(24.0));
+/// Reconcile settings widgets with application state; runs ~10 Hz.
+pub(crate) fn sync_settings(app: &App, h: &mut SettingsHandles) {
+    // Conditional-row visibility
+    if app.config.video_source == VideoSource::Camera {
+        h.camera_rows.show();
+    } else {
+        h.camera_rows.hide();
+    }
+    if app.config.resolution == Resolution::Custom {
+        h.custom_size_rows.show();
+    } else {
+        h.custom_size_rows.hide();
+    }
+    if app.config.fps_preset == FpsPreset::Custom {
+        h.custom_fps_rows.show();
+    } else {
+        h.custom_fps_rows.hide();
+    }
 
-    container(content)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .style(|_t: &Theme| container::Style {
-            background: Some(SURFACE.into()),
-            ..Default::default()
-        })
-        .into()
+    if app.settings_dirty {
+        let source_idx = match app.config.video_source {
+            VideoSource::Camera => 0,
+            VideoSource::Display => 1,
+        };
+        rebuild_combobox(
+            &mut h.source_combo,
+            &["Camera".to_string(), "Display".to_string()],
+            source_idx,
+            &h.suppress,
+        );
+
+        let facing_idx = match app.config.camera_facing {
+            CameraFacing::Front => 0,
+            CameraFacing::Back => 1,
+            CameraFacing::External => 2,
+        };
+        rebuild_combobox(
+            &mut h.facing_combo,
+            &[
+                "Front".to_string(),
+                "Back".to_string(),
+                "External".to_string(),
+            ],
+            facing_idx,
+            &h.suppress,
+        );
+
+        let res_labels: Vec<String> = Resolution::all().iter().map(|r| r.to_string()).collect();
+        let res_idx = Resolution::all()
+            .iter()
+            .position(|r| *r == app.config.resolution)
+            .unwrap_or(0) as i32;
+        rebuild_combobox(&mut h.res_combo, &res_labels, res_idx, &h.suppress);
+
+        let fps_labels: Vec<String> = FpsPreset::all().iter().map(|f| f.to_string()).collect();
+        let fps_idx = FpsPreset::all()
+            .iter()
+            .position(|f| *f == app.config.fps_preset)
+            .unwrap_or(0) as i32;
+        rebuild_combobox(&mut h.fps_combo, &fps_labels, fps_idx, &h.suppress);
+
+        h.autostart_cb.set_checked(app.config.autostart);
+        h.autoactivate_cb
+            .set_checked(app.config.auto_activate_on_plug);
+        h.screenoff_cb.set_checked(app.config.screen_off);
+        h.overlay_cb.set_checked(app.config.show_overlay);
+        h.preview_cb.set_checked(app.config.show_preview);
+    }
+
+    if let Some(ref err) = app.error {
+        h.status_label.set_text(&format!("❌ {err}"));
+    }
 }
 
-// ─── Helper widgets ──────────────────────────────────────────────────
-
-fn section_header(label: &'static str) -> Element<'static, Message> {
-    text(label)
-        .size(18)
-        .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() })
-        .into()
-}
-
-fn toggle_row(
-    label: &str,
-    value: bool,
-    on_toggle: impl Fn(bool) -> Message + 'static,
-) -> Element<'_, Message> {
-    row![
-        text(label)
-            .width(Length::Fixed(240.0))
-            .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-        toggler(value).on_toggle(on_toggle),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center)
-    .into()
-}
-
-fn styled_button(
-    label: &str,
-    color: Color,
-    msg: Message,
-) -> Element<'_, Message> {
-    button(
-        text(label)
-            .size(14)
-            .style(|_t| text::Style { color: Some(TEXT_PRIMARY), ..Default::default() }),
-    )
-    .on_press(msg)
-    .style(move |_t: &Theme, _s| button::Style {
-        background: Some(color.into()),
-        border: iced::Border { color: Color::TRANSPARENT, width: 0.0, radius: 8.0.into() },
-        text_color: TEXT_PRIMARY,
-        ..Default::default()
-    })
-    .padding(10)
-    .into()
+/// Push every field value from `config` into the widgets. Used at build
+/// time and after "Reset Defaults"; intentionally not called every tick so
+/// we don't clobber in-flight edits.
+pub(crate) fn apply_all(app: &App, h: &mut SettingsHandles) {
+    let cfg = &app.config;
+    h.scrcpy_entry.set_value(&cfg.scrcpy_path);
+    h.v4l2_entry.set_value(&cfg.v4l2_device);
+    h.camera_id_entry.set_value(&cfg.camera_id);
+    h.width_spin.set_value(cfg.custom_width as i32);
+    h.height_spin.set_value(cfg.custom_height as i32);
+    h.custom_fps_spin.set_value(cfg.custom_fps as i32);
+    h.bitrate_spin.set_value(cfg.bitrate as i32);
+    sync_settings(app, h);
 }

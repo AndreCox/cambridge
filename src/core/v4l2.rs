@@ -4,25 +4,25 @@ use std::process::Command;
 pub fn find_v4l2loopback_devices() -> Vec<(String, String)> {
     let mut devices = Vec::new();
 
-    if let Ok(output) = Command::new("v4l2-ctl").args(["--list-devices"]).output() {
-        if output.status.success() {
-            let text = String::from_utf8_lossy(&output.stdout);
-            let mut current_name: Option<String> = None;
+    if let Ok(output) = Command::new("v4l2-ctl").args(["--list-devices"]).output()
+        && output.status.success()
+    {
+        let text = String::from_utf8_lossy(&output.stdout);
+        let mut current_name: Option<String> = None;
 
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() {
-                    continue;
-                }
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
 
-                if !line.starts_with('\t') {
-                    // Device name line
-                    current_name = Some(trimmed.trim_end_matches(':').to_string());
-                } else if let Some(ref name) = current_name {
-                    // Device path line like "/dev/video10"
-                    if trimmed.contains("/dev/video") && name.contains("v4l2loopback") {
-                        devices.push((trimmed.to_string(), name.clone()));
-                    }
+            if !line.starts_with('\t') {
+                // Device name line
+                current_name = Some(trimmed.trim_end_matches(':').to_string());
+            } else if let Some(ref name) = current_name {
+                // Device path line like "/dev/video10"
+                if trimmed.contains("/dev/video") && name.contains("v4l2loopback") {
+                    devices.push((trimmed.to_string(), name.clone()));
                 }
             }
         }
@@ -43,9 +43,16 @@ pub fn is_module_loaded() -> bool {
 }
 
 /// Load the v4l2loopback kernel module (requires root).
+/// Loads with exclusive_caps=1 (required for the device to be seen as a
+/// capture device by camera apps) and the documented card label.
 pub fn load_module() -> bool {
     Command::new("pkexec")
-        .args(["modprobe", "v4l2loopback"])
+        .args([
+            "modprobe",
+            "v4l2loopback",
+            "exclusive_caps=1",
+            "card_label=CamBridge",
+        ])
         .output()
         .map(|o| o.status.success())
         .unwrap_or(false)

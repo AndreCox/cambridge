@@ -1,0 +1,13 @@
+[Unit]
+Description=CamBridge - auto-activate stream on phone plug-in
+After=graphical-session.target
+Wants=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/cambridge --auto-activate
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=graphical-session.target

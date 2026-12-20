@@ -1,60 +1,27 @@
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::sync::mpsc;
 use std::thread;
 
-use iced::widget::{button, column, container, pick_list, row, text, Space};
-use iced::widget::image::Image;
-use iced::{Alignment, Color, Element, Length, Padding, Theme};
+use libui::controls::*;
+use libui::prelude::*;
 
-use crate::core::config::{CameraFacing, Resolution};
-use crate::core::device;
+use crate::core::config::{CameraFacing, Config, FpsPreset, Resolution, VideoSource};
+use crate::core::device::{self, AdbDevice};
 use crate::core::preview::Preview;
 use crate::core::scrcpy;
 use crate::core::v4l2;
-use crate::ui::Page;
 
-use super::help_view;
-use super::settings_view;
+use super::settings_view::SettingsHandles;
+pub(crate) use super::settings_view::sync_settings;
 
-// ─── Color palette ───────────────────────────────────────────────────
-const SURFACE: Color = Color::from_rgb8(22, 24, 32);
-const CARD_BG: Color = Color::from_rgb8(30, 33, 44);
-const SIDEBAR_BG: Color = Color::from_rgb8(18, 20, 26);
-const ACCENT: Color = Color::from_rgb8(80, 160, 255);
-const ACCENT_DIM: Color = Color::from_rgb8(50, 100, 170);
-const TEXT_PRIMARY: Color = Color::from_rgb8(225, 230, 245);
-const TEXT_SECONDARY: Color = Color::from_rgb8(140, 148, 170);
-const TEXT_MUTED: Color = Color::from_rgb8(80, 88, 110);
-const BORDER: Color = Color::from_rgb8(48, 52, 68);
-const SUCCESS: Color = Color::from_rgb8(72, 200, 128);
-const DANGER: Color = Color::from_rgb8(220, 70, 70);
-const WARNING: Color = Color::from_rgb8(240, 180, 60);
-const LIVE_RED: Color = Color::from_rgb8(240, 50, 50);
-
-#[derive(Debug, Clone)]
-pub enum Message {
-    Navigate(Page),
-    RefreshDevices,
-    SelectDevice(Option<String>),
-    StartStream,
-    StopStream,
-    StreamStopped(String),
-    Settings(settings_view::Message),
-    Tick,
-    // Camera
-    ListCameras,
-    CamerasFound(Vec<scrcpy::CameraInfo>),
-    SelectCameraFacing(CameraFacing),
-    SelectCameraById(String),
-    // Preview
-    PreviewFrame,
-    // Channel-based async result
-    CameraListResult(Vec<scrcpy::CameraInfo>),
-}
-
+/// Application state. Shared with all widget callbacks and the periodic
+/// tick loop via `Rc<RefCell<..>>`; all background work (ADB listing,
+/// camera detection, scrcpy exit monitoring, preview frames) is polled
+/// off channels from the tick.
 pub struct App {
-    pub page: Page,
-    pub config: crate::core::config::Config,
-    pub devices: Vec<device::AdbDevice>,
+    pub config: Config,
+    pub devices: Vec<AdbDevice>,
     pub selected_device: Option<String>,
     pub is_streaming: bool,
     pub status: String,
@@ -63,35 +30,49 @@ pub struct App {
     pub v4l2_available: bool,
     pub scrcpy_available: bool,
     pub ffmpeg_available: bool,
-    pub fps: u32,
-    scrcpy_pid: Option<u32>,
-    // Camera
     pub cameras: Vec<scrcpy::CameraInfo>,
     pub listing_cameras: bool,
+    pub camera_detail: String,
+    scrcpy_child_id: Option<u32>,
+    stream_watch_rx: Option<mpsc::Receiver<String>>,
+    devices_rx: Option<mpsc::Receiver<Vec<AdbDevice>>>,
     camera_result_rx: Option<mpsc::Receiver<Vec<scrcpy::CameraInfo>>>,
-    // Preview
+    settings_status_rx: Option<mpsc::Receiver<String>>,
     preview: Option<Preview>,
-    preview_image: Option<iced::widget::image::Handle>,
+    preview_frames: u64,
+    preview_sec_frames: u32,
+    preview_fps: u32,
     preview_tick_count: u32,
+    pub device_combo_dirty: bool,
+    pub camera_combo_dirty: bool,
+    pub quick_dirty: bool,
+    pub settings_dirty: bool,
 }
 
 impl Default for App {
     fn default() -> Self {
-        let config = crate::core::config::Config::load();
+        let config = Config::load();
         let adb_available = device::is_adb_available();
         let v4l2_available = v4l2::is_module_loaded();
         let scrcpy_available = scrcpy::find_scrcpy(&config.scrcpy_path).is_some();
         let ffmpeg_available = Preview::is_ffmpeg_available();
-        let devices = if adb_available {
-            device::list_devices()
+
+        // Device listing blocks on adb (cold server start, per-device
+        // shell queries) — run it off the UI thread.
+        let devices_rx = if adb_available {
+            let (tx, rx) = mpsc::channel();
+            thread::spawn(move || {
+                let devs = device::list_devices();
+                let _ = tx.send(devs);
+            });
+            Some(rx)
         } else {
-            Vec::new()
+            None
         };
 
         Self {
-            page: Page::Main,
             config,
-            devices,
+            devices: Vec::new(),
             selected_device: None,
             is_streaming: false,
             status: "Ready".to_string(),
@@ -100,14 +81,23 @@ impl Default for App {
             v4l2_available,
             scrcpy_available,
             ffmpeg_available,
-            fps: 0,
-            scrcpy_pid: None,
             cameras: Vec::new(),
             listing_cameras: false,
+            camera_detail: String::new(),
+            scrcpy_child_id: None,
+            stream_watch_rx: None,
+            devices_rx,
             camera_result_rx: None,
+            settings_status_rx: None,
             preview: None,
-            preview_image: None,
+            preview_frames: 0,
+            preview_sec_frames: 0,
+            preview_fps: 0,
             preview_tick_count: 0,
+            device_combo_dirty: true,
+            camera_combo_dirty: true,
+            quick_dirty: true,
+            settings_dirty: true,
         }
     }
 }
@@ -117,780 +107,370 @@ impl App {
         Self::default()
     }
 
-    pub fn update(&mut self, message: Message) -> iced::Task<Message> {
-        match message {
-            Message::Navigate(page) => {
-                self.page = page;
-            }
-            Message::RefreshDevices => {
-                self.devices = device::list_devices();
-                self.status = if self.devices.is_empty() {
-                    "No devices found".to_string()
-                } else {
-                    format!("Found {} device(s)", self.devices.len())
-                };
-                self.error = None;
-            }
-            Message::SelectDevice(serial) => {
-                self.selected_device = serial;
-                self.cameras.clear();
-                if self.selected_device.is_some() {
-                    self.error = None;
-                }
-            }
-            Message::ListCameras => {
-                if let Some(ref serial) = self.selected_device {
-                    self.listing_cameras = true;
-                    let (tx, rx) = mpsc::channel();
-                    self.camera_result_rx = Some(rx);
-                    let serial = serial.clone();
-                    thread::spawn(move || {
-                        let cams = scrcpy::list_cameras(Some(&serial));
-                        let _ = tx.send(cams);
-                    });
-                } else {
-                    self.error = Some("Select a device first".into());
-                }
-            }
-            Message::CamerasFound(cameras) => {
-                self.listing_cameras = false;
-                self.cameras = cameras;
-                if self.cameras.is_empty() {
-                    self.status = "No cameras detected on device".into();
-                } else {
-                    self.status = format!("Found {} camera(s)", self.cameras.len());
-                    // Auto-select facing based on first camera
-                    if let Some(ref first) = self.cameras.first() {
-                        if first.facing == "front" {
-                            self.config.camera_facing = CameraFacing::Front;
-                        } else if first.facing == "back" {
-                            self.config.camera_facing = CameraFacing::Back;
-                        } else if first.facing == "external" {
-                            self.config.camera_facing = CameraFacing::External;
-                        }
-                    }
-                }
-            }
-            Message::CameraListResult(cameras) => {
-                self.listing_cameras = false;
-                self.cameras = cameras;
-                if self.cameras.is_empty() {
-                    self.status = "No cameras detected".into();
-                } else {
-                    self.status = format!("Found {} camera(s)", self.cameras.len());
-                    if let Some(ref first) = self.cameras.first() {
-                        if first.facing == "front" {
-                            self.config.camera_facing = CameraFacing::Front;
-                        } else if first.facing == "back" {
-                            self.config.camera_facing = CameraFacing::Back;
-                        } else if first.facing == "external" {
-                            self.config.camera_facing = CameraFacing::External;
-                        }
-                    }
-                }
-            }
-            Message::SelectCameraFacing(facing) => {
-                let facing_str = format!("{facing}").to_lowercase();
-                self.config.camera_facing = facing;
-                // Also auto-set camera_id if there's a matching camera
-                for cam in &self.cameras {
-                    if cam.facing == facing_str {
-                        self.config.camera_id = cam.id.clone();
-                        break;
-                    }
-                }
-            }
-            Message::SelectCameraById(id) => {
-                self.config.camera_id = id;
-                // Also update facing to match
-                if let Some(cam) = self.cameras.iter().find(|c| c.id == self.config.camera_id) {
-                    self.config.camera_facing = match cam.facing.as_str() {
-                        "front" => CameraFacing::Front,
-                        "external" => CameraFacing::External,
-                        _ => CameraFacing::Back,
-                    };
-                }
-            }
-            Message::StartStream => {
-                match self.start_stream() {
-                    Ok(()) => {
-                        self.is_streaming = true;
-                        self.error = None;
-                        self.status = "Streaming...".to_string();
-                        if self.config.show_preview {
-                            self.start_preview();
-                        }
-                    }
-                    Err(e) => {
-                        self.error = Some(e);
-                        self.status = "Failed to start".to_string();
-                    }
-                }
-            }
-            Message::StopStream => {
-                self.stop_stream();
-                self.is_streaming = false;
-                self.fps = 0;
-                self.stop_preview();
-                self.status = "Stopped".to_string();
-            }
-            Message::StreamStopped(reason) => {
-                self.is_streaming = false;
-                self.fps = 0;
-                self.stop_preview();
-                self.status = format!("Stopped: {reason}");
-            }
-            Message::Settings(msg) => {
-                return settings_view::update(&mut self.config, msg);
-            }
-            Message::Tick => {
-                // Check camera result channel
-                if let Some(ref rx) = self.camera_result_rx {
-                    if let Ok(cameras) = rx.try_recv() {
-                        self.camera_result_rx = None;
-                        self.cameras = cameras;
-                        self.listing_cameras = false;
-                        if self.cameras.is_empty() {
-                            self.status = "No cameras detected on device".into();
-                        } else {
-                            self.status = format!("Found {} camera(s)", self.cameras.len());
-                            if let Some(ref first) = self.cameras.first() {
-                                if first.facing == "front" {
-                                    self.config.camera_facing = CameraFacing::Front;
-                                } else if first.facing == "back" {
-                                    self.config.camera_facing = CameraFacing::Back;
-                                } else if first.facing == "external" {
-                                    self.config.camera_facing = CameraFacing::External;
-                                }
-                            }
-                        }
-                    }
-                }
-                // Periodic preview frame grab
-                if self.is_streaming && self.config.show_preview {
-                    self.preview_tick_count += 1;
-                    if self.preview_tick_count % 3 == 0 {
-                        if let Some(ref preview) = self.preview {
-                            preview.grab_frame();
-                            if let Some(pixels) = preview.latest_frame_pixels() {
-                                let w = self.config.effective_width();
-                                let h = self.config.effective_height();
-                                let expected = (w * h * 4) as usize;
-                                if pixels.len() >= expected {
-                                    let handle = iced::widget::image::Handle::from_rgba(
-                                        w, h, pixels[..expected].to_vec(),
-                                    );
-                                    self.preview_image = Some(handle);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            Message::PreviewFrame => {}
-        }
-        iced::Task::none()
+    pub(crate) fn clear_dirty_flags(&mut self) {
+        self.device_combo_dirty = false;
+        self.camera_combo_dirty = false;
+        self.quick_dirty = false;
+        self.settings_dirty = false;
     }
 
-    pub fn view(&self) -> Element<'_, Message> {
-        let sidebar = self.sidebar();
-        let content = match self.page {
-            Page::Main => self.main_view(),
-            Page::Settings => {
-                settings_view::view(&self.config).map(Message::Settings)
-            }
-            Page::Help => {
-                help_view::view().map(|_| Message::Tick)
-            }
-        };
-        row![sidebar, content].into()
-    }
-
-    pub fn theme(&self) -> Theme {
-        Theme::Dark
-    }
-
-    // ─── Sidebar ───────────────────────────────────────────────────
-
-    fn sidebar(&self) -> Element<'_, Message> {
-        let nav_button = |label: &'static str, page: Page, active: bool| -> Element<'static, Message> {
-            let bg = if active { ACCENT_DIM } else { Color::TRANSPARENT };
-            let fg = if active { TEXT_PRIMARY } else { TEXT_SECONDARY };
-            container(
-                button(text(label).size(14).style(move |_t| text::Style {
-                    color: Some(fg),
-                    ..Default::default()
-                }))
-                .on_press(Message::Navigate(page))
-                .width(Length::Fixed(130.0))
-                .padding(8)
-                .style(move |_t: &Theme, _s| button::Style {
-                    background: Some(bg.into()),
-                    border: iced::Border {
-                        color: Color::TRANSPARENT,
-                        width: 0.0,
-                        radius: 6.0.into(),
-                    },
-                    ..Default::default()
-                }),
-            )
-            .padding(2)
-            .style(move |_t: &Theme| container::Style {
-                background: Some(SIDEBAR_BG.into()),
-                ..Default::default()
-            })
-            .into()
-        };
-
-        let status_dot = if self.is_streaming {
-            text("● LIVE")
-                .size(13)
-                .style(|_t| text::Style { color: Some(LIVE_RED), ..Default::default() })
-        } else {
-            text("● Idle")
-                .size(13)
-                .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-        };
-
-        container(
-            column![
-                text("📷 CamBridge")
-                    .size(20)
-                    .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-                Space::new().height(4),
-                text("Android Webcam")
-                    .size(11)
-                    .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() }),
-                Space::new().height(20),
-                nav_button("Main", Page::Main, self.page == Page::Main),
-                Space::new().height(2),
-                nav_button("Settings", Page::Settings, self.page == Page::Settings),
-                Space::new().height(2),
-                nav_button("Help", Page::Help, self.page == Page::Help),
-                Space::new().height(8),
-                status_dot,
-                Space::new().height(4),
-                column![
-                    status_chip("ADB", self.adb_available),
-                    Space::new().height(2),
-                    status_chip("scrcpy", self.scrcpy_available),
-                    Space::new().height(2),
-                    status_chip("v4l2loop", self.v4l2_available),
-                ]
-            ]
-            .spacing(3)
-            .align_x(Alignment::Center),
-        )
-        .width(Length::Fixed(160.0))
-        .height(Length::Fill)
-        .padding(Padding {
-            top: 16.0,
-            right: 8.0,
-            bottom: 16.0,
-            left: 8.0,
-        })
-        .style(|_t: &Theme| container::Style {
-            background: Some(SIDEBAR_BG.into()),
-            ..Default::default()
-        })
-        .into()
-    }
-
-    // ─── Main view ─────────────────────────────────────────────────
-
-    fn main_view(&self) -> Element<'_, Message> {
-        let header = row![
-            text("Phone Camera → Webcam")
-                .size(24)
-                .style(|_t| text::Style { color: Some(TEXT_PRIMARY), ..Default::default() }),
-            Space::new().width(Length::Fill),
-            if self.is_streaming {
-                text("● LIVE")
-                    .size(14)
-                    .style(|_t| text::Style { color: Some(LIVE_RED), ..Default::default() })
-            } else {
-                text("")
-            }
-        ]
-        .align_y(Alignment::Center);
-
-        // ── Device card ──
-        let device_options: Vec<String> =
-            self.devices.iter().map(|d| d.serial.clone()).collect();
-        let device_display: Vec<String> =
-            self.devices.iter().map(|d| device::device_label(d)).collect();
-
-        let selected_display = self.selected_device.as_ref().and_then(|sel| {
-            self.devices
-                .iter()
-                .find(|d| &d.serial == sel)
-                .map(|d| device::device_label(d))
-        });
-
-        let device_pick = pick_list(
-            device_display.clone(),
-            selected_display,
-            move |display: String| {
-                let serial = device_display
-                    .iter()
-                    .position(|d| d == &display)
-                    .and_then(|idx| device_options.get(idx).cloned());
-                Message::SelectDevice(serial)
-            },
-        )
-        .placeholder("No device selected...")
-        .width(Length::Fixed(340.0));
-
-        let device_card = card(column![
-            text("📱 Device")
-                .size(16)
-                .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-            Space::new().height(8),
-            row![
-                device_pick,
-                Space::new().width(8),
-                icon_button("🔄", Message::RefreshDevices),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            if let Some(ref sel) = self.selected_device {
-                if let Some(dev) = self.devices.iter().find(|d| &d.serial == sel) {
-                    Space::new().height(4);
-                    let info = if !dev.screen_resolution.is_empty() {
-                        format!(
-                            "  📐 {} · Android {}",
-                            dev.screen_resolution, dev.android_version
-                        )
-                    } else {
-                        format!("  Android {}", dev.android_version)
-                    };
-                    text(info)
-                        .size(12)
-                        .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-                } else {
-                    text("")
-                }
-            } else {
-                text("")
-            },
-        ]);
-
-        // ── Camera card ──
-        let camera_card = if self.config.video_source
-            == crate::core::config::VideoSource::Camera
+    /// Poll all background channels and refresh derived state. Called from
+    /// the tick loop, which runs on the UI thread.
+    pub(crate) fn poll(&mut self) {
+        // Device listing result
+        if let Some(rx) = self.devices_rx.as_ref()
+            && let Ok(devices) = rx.try_recv()
         {
-            let list_cams_btn: Element<'_, Message> = if !self.listing_cameras
-                && self.selected_device.is_some()
+            self.devices_rx = None;
+            self.devices = devices;
+            self.cameras.clear();
+            self.camera_detail.clear();
+            // Keep a valid selection if the serial survived the refresh.
+            let still_connected = self
+                .selected_device
+                .as_ref()
+                .map(|sel| self.devices.iter().any(|d| &d.serial == sel))
+                .unwrap_or(false);
+            if !still_connected {
+                self.selected_device = None;
+            }
+            self.camera_combo_dirty = true;
+            self.device_combo_dirty = true;
+            self.status = if self.devices.is_empty() {
+                "No devices found".to_string()
+            } else {
+                format!("Found {} device(s)", self.devices.len())
+            };
+        }
+        // Camera list result
+        if let Some(rx) = self.camera_result_rx.as_ref()
+            && let Ok(cameras) = rx.try_recv()
+        {
+            self.camera_result_rx = None;
+            self.apply_cameras(cameras);
+        }
+        // scrcpy exit monitoring
+        if let Some(rx) = self.stream_watch_rx.as_ref()
+            && let Ok(reason) = rx.try_recv()
+        {
+            self.stream_watch_rx = None;
+            self.is_streaming = false;
+            self.stop_preview();
+            self.status = format!("Stopped: {reason}");
+        }
+        // Settings background tasks (autostart / udev toggles via pkexec)
+        if let Some(rx) = self.settings_status_rx.as_ref()
+            && let Ok(report) = rx.try_recv()
+        {
+            self.settings_status_rx = None;
+            self.status = report;
+        }
+        // Periodic preview frame stats
+        if self.is_streaming && self.config.show_preview {
+            self.preview_tick_count += 1;
+            if self.preview_tick_count.is_multiple_of(3)
+                && let Some(ref preview) = self.preview
             {
-                button(text("🔍 Detect Cameras").size(12))
-                    .on_press(Message::ListCameras)
-                    .style(|_t: &Theme, _s| button::Style {
-                        background: Some(ACCENT_DIM.into()),
-                        border: iced::Border {
-                            color: ACCENT,
-                            width: 1.0,
-                            radius: 6.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .padding(6)
-                    .into()
-            } else if self.listing_cameras {
-                text("  ⏳ Detecting...")
-                    .size(12)
-                    .style(|_t| text::Style { color: Some(WARNING), ..Default::default() })
-                    .into()
-            } else {
-                text("")
-                    .size(12)
-                    .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-                    .into()
-            };
-
-            // When cameras are detected, show clickable camera buttons; otherwise show facing dropdown
-            let camera_picker: Element<'_, Message> = if !self.cameras.is_empty() {
-                // Render each camera as a clickable button showing icon + label
-                let camera_buttons: Vec<Element<'_, Message>> = self
-                    .cameras
-                    .iter()
-                    .map(|cam| {
-                        let is_selected = self.config.camera_id == cam.id;
-                        let bg = if is_selected { ACCENT_DIM } else { SIDEBAR_BG };
-                        let fg = if is_selected { ACCENT } else { TEXT_SECONDARY };
-                        let label = cam.picker_label();
-                        let cam_id = cam.id.clone();
-                        button(
-                            row![
-                                text(format!("{} ", cam.lens.icon()))
-                                    .size(13),
-                                text(label)
-                                    .size(11)
-                                    .style(move |_t| text::Style { color: Some(fg), ..Default::default() }),
-                            ]
-                            .spacing(4)
-                            .align_y(Alignment::Center),
-                        )
-                        .on_press(Message::SelectCameraById(cam_id))
-                        .style(move |_t: &Theme, _s| button::Style {
-                            background: Some(bg.into()),
-                            border: iced::Border {
-                                color: if is_selected { ACCENT } else { BORDER },
-                                width: 1.0,
-                                radius: 6.0.into(),
-                            },
-                            ..Default::default()
-                        })
-                        .width(Length::Fixed(340.0))
-                        .padding(6)
-                        .into()
-                    })
-                    .collect();
-                column(camera_buttons).spacing(3).into()
-            } else {
-                // Fallback: basic facing dropdown
-                let facing_options =
-                    [CameraFacing::Front, CameraFacing::Back, CameraFacing::External];
-                let facing_pick = pick_list(
-                    facing_options.to_vec(),
-                    Some(self.config.camera_facing.clone()),
-                    Message::SelectCameraFacing,
-                )
-                .width(Length::Fixed(180.0));
-                facing_pick.into()
-            };
-
-            // Detail pane showing camera specs when cameras are detected
-            let camera_details: Element<'_, Message> = if !self.cameras.is_empty() {
-                if !self.config.camera_id.is_empty() {
-                    if let Some(cam) = self.cameras.iter().find(|c| c.id == self.config.camera_id) {
-                        camera_detail_row(cam)
-                    } else {
-                        text("  Select a camera above")
-                            .size(11)
-                            .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-                            .into()
-                    }
-                } else {
-                    text("  Click 🔍 to detect cameras on device")
-                        .size(11)
-                        .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-                        .into()
+                preview.grab_frame();
+                if preview.latest_frame_pixels().is_some() {
+                    self.preview_frames += 1;
+                    self.preview_sec_frames += 1;
                 }
-            } else {
-                text("  Connect a phone and click 🔍 to auto-detect wide/tele/ultra-wide lenses")
-                    .size(11)
-                    .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() })
-                    .into()
-            };
+            }
+            if self.preview_tick_count.is_multiple_of(10) {
+                self.preview_fps = self.preview_sec_frames;
+                self.preview_sec_frames = 0;
+            }
+        }
+    }
 
-            card(column![
-                row![
-                    text("📷 Camera")
-                        .size(16)
-                        .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-                    Space::new().width(Length::Fill),
-                    list_cams_btn,
-                ],
-                Space::new().height(8),
-                row![
-                    text("Lens:")
-                        .size(13)
-                        .style(|_t| text::Style { color: Some(TEXT_SECONDARY), ..Default::default() }),
-                    camera_picker,
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                camera_details,
-            ])
+    /// Apply a freshly-detected camera list: store it, auto-select the
+    /// facing of the first camera, and refresh the details pane.
+    fn apply_cameras(&mut self, cameras: Vec<scrcpy::CameraInfo>) {
+        self.listing_cameras = false;
+        self.cameras = cameras;
+        self.camera_combo_dirty = true;
+        if self.cameras.is_empty() {
+            self.status = "No cameras detected on device".into();
+            self.camera_detail = String::new();
         } else {
-            card(column![
-                text("🖥 Display")
-                    .size(16)
-                    .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-                Space::new().height(4),
-                if let Some(ref sel) = self.selected_device {
-                    if let Some(dev) = self.devices.iter().find(|d| &d.serial == sel) {
-                        let res_text = if !dev.screen_resolution.is_empty() {
-                            format!("  Screen: {}", dev.screen_resolution)
-                        } else {
-                            "  Resolution: auto-detected".into()
-                        };
-                        text(res_text)
-                            .size(12)
-                            .style(|_t| text::Style {
-                                color: Some(TEXT_MUTED),
-                                ..Default::default()
-                            })
-                    } else {
-                        text("")
-                    }
-                } else {
-                    text("  Select a device first")
-                        .size(12)
-                        .style(|_t| text::Style {
-                            color: Some(TEXT_MUTED),
-                            ..Default::default()
-                        })
-                },
-            ])
-        };
-
-        // ── Quick settings card ──
-        let res_pick = pick_list(
-            Resolution::all().to_vec(),
-            Some(self.config.resolution),
-            |r| Message::Settings(settings_view::Message::ResolutionChanged(r)),
-        )
-        .width(Length::Fixed(200.0));
-
-        let fps_presets = crate::core::config::FpsPreset::all().to_vec();
-        let fps_pick = pick_list(
-            fps_presets,
-            Some(self.config.fps_preset),
-            |f| Message::Settings(settings_view::Message::FpsPresetChanged(f)),
-        )
-        .width(Length::Fixed(160.0));
-
-        let quick_settings_card = card(column![
-            text("⚙ Quick Settings")
-                .size(16)
-                .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-            Space::new().height(8),
-            row![
-                text("Resolution:")
-                    .size(13)
-                    .style(|_t| text::Style {
-                        color: Some(TEXT_SECONDARY),
-                        ..Default::default()
-                    }),
-                res_pick,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-            Space::new().height(6),
-            row![
-                text("Frame Rate:")
-                    .size(13)
-                    .style(|_t| text::Style {
-                        color: Some(TEXT_SECONDARY),
-                        ..Default::default()
-                    }),
-                fps_pick,
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center),
-        ]);
-
-        // ── Preview card ──
-        let preview_card = if self.config.show_preview {
-            let preview_content: Element<'_, Message> =
-                if let Some(ref handle) = self.preview_image {
-                    Image::new(handle.clone())
-                        .width(Length::Fixed(320.0))
-                        .height(Length::Fixed(180.0))
-                        .into()
-                } else if self.is_streaming {
-                    container(
-                        text("Capturing preview...")
-                            .size(12)
-                            .style(|_t| text::Style {
-                                color: Some(TEXT_MUTED),
-                                ..Default::default()
-                            }),
-                    )
-                    .width(Length::Fixed(320.0))
-                    .height(Length::Fixed(180.0))
-                    .style(|_t: &Theme| container::Style {
-                        background: Some(CARD_BG.into()),
-                        border: iced::Border {
-                            color: BORDER,
-                            width: 1.0,
-                            radius: 8.0.into(),
-                        },
-                        ..Default::default()
-                    })
-                    .into()
-                } else {
-                    container(
-                        text("Preview will appear here")
-                            .size(12)
-                            .style(|_t| text::Style {
-                                color: Some(TEXT_MUTED),
-                                ..Default::default()
-                            }),
-                    )
-                    .width(Length::Fixed(320.0))
-                    .height(Length::Fixed(180.0))
-                    .center_x(Length::Fixed(320.0))
-                    .center_y(Length::Fixed(180.0))
-                    .into()
+            self.status = format!("Found {} camera(s)", self.cameras.len());
+            if let Some(first) = self.cameras.first() {
+                self.config.camera_facing = match first.facing.as_str() {
+                    "front" => CameraFacing::Front,
+                    "external" => CameraFacing::External,
+                    _ => CameraFacing::Back,
                 };
+            }
+        }
+        self.recompute_camera_detail();
+        self.settings_dirty = true;
+    }
 
-            card(column![
-                text("👁 Preview")
-                    .size(16)
-                    .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-                Space::new().height(8),
-                preview_content,
-                if !self.ffmpeg_available {
-                    column![
-                        Space::new().height(4),
-                        text("⚠ ffmpeg required for preview")
-                            .size(11)
-                            .style(|_t| text::Style {
-                                color: Some(WARNING),
-                                ..Default::default()
-                            }),
-                    ]
-                } else {
-                    column![]
-                },
-            ])
-        } else {
-            card(column![
-                text("👁 Preview")
-                    .size(16)
-                    .style(|_t| text::Style { color: Some(ACCENT), ..Default::default() }),
-                Space::new().height(4),
-                text("Enable in Settings → Show live preview")
-                    .size(12)
-                    .style(|_t| text::Style {
-                        color: Some(TEXT_MUTED),
-                        ..Default::default()
-                    }),
-            ])
-        };
-
-        // ── Control button ──
-        let control_btn: Element<'_, Message> = if self.is_streaming {
-            button(
-                text("■ Stop Streaming")
-                    .size(16)
-                    .style(|_t| text::Style {
-                        color: Some(TEXT_PRIMARY),
-                        ..Default::default()
-                    }),
-            )
-            .on_press(Message::StopStream)
-            .style(|_t: &Theme, _s| button::Style {
-                background: Some(DANGER.into()),
-                border: iced::Border {
-                    color: DANGER,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            })
-            .width(Length::Fixed(200.0))
-            .padding(14)
-            .into()
-        } else {
-            let can_start = self.adb_available
-                && self.v4l2_available
-                && self.scrcpy_available
-                && self.selected_device.is_some();
-            let bg = if can_start { SUCCESS } else { TEXT_MUTED };
-            button(
-                text("▶ Start Streaming")
-                    .size(16)
-                    .style(|_t| text::Style {
-                        color: Some(TEXT_PRIMARY),
-                        ..Default::default()
-                    }),
-            )
-            .on_press_maybe(if can_start {
-                Some(Message::StartStream)
+    fn recompute_camera_detail(&mut self) {
+        if let Some(cam) = self.cameras.iter().find(|c| c.id == self.config.camera_id) {
+            let mut specs: Vec<String> = Vec::new();
+            if let Some(fov) = cam.fov_degrees {
+                specs.push(format!("FOV {fov:.0}°"));
+            }
+            if let Some(res) = &cam.resolution {
+                specs.push(res.clone());
+            }
+            if cam.supports_zoom {
+                specs.push("zoom supported".to_string());
+            }
+            let spec_text = if specs.is_empty() {
+                "No additional info".to_string()
             } else {
-                None
-            })
-            .style(move |_t: &Theme, _s| button::Style {
-                background: Some(bg.into()),
-                border: iced::Border {
-                    color: bg,
-                    width: 1.0,
-                    radius: 10.0.into(),
-                },
-                ..Default::default()
-            })
-            .width(Length::Fixed(200.0))
-            .padding(14)
-            .into()
-        };
-
-        // Status & error
-        let status_text = if self.is_streaming {
-            text(format!("  ✅ {}", self.status))
-                .size(13)
-                .style(|_t| text::Style { color: Some(SUCCESS), ..Default::default() })
-        } else {
-            text(format!("  {}", self.status))
-                .size(13)
-                .style(|_t| text::Style {
-                    color: Some(TEXT_SECONDARY),
-                    ..Default::default()
-                })
-        };
-
-        let error_text = if let Some(ref err) = self.error {
-            text(format!("  ❌ {err}"))
-                .size(13)
-                .style(|_t| text::Style { color: Some(DANGER), ..Default::default() })
-        } else {
-            text("")
-        };
-
-        // ── Layout ──
-        let check_cameras_btn: Element<'_, Message> =
-            if self.listing_cameras {
-                text("  Detecting cameras...")
-                    .size(12)
-                    .style(|_t| text::Style { color: Some(WARNING), ..Default::default() })
-                    .into()
-            } else {
-                text("").into()
+                specs.join(" · ")
             };
+            self.camera_detail = format!(
+                "{} {}  —  ID: {}  ·  {spec_text}",
+                cam.lens.icon(),
+                cam.lens.display_name(),
+                cam.id
+            );
+        } else if !self.cameras.is_empty() {
+            self.camera_detail = "Select a camera above".to_string();
+        } else {
+            self.camera_detail = String::new();
+        }
+    }
 
-        let left_col = column![
-            header,
-            Space::new().height(16),
-            device_card,
-            Space::new().height(8),
-            camera_card,
-            Space::new().height(8),
-            quick_settings_card,
-        ]
-        .spacing(4)
-        .width(Length::Fixed(420.0))
-        .padding(Padding::new(20.0));
+    // ─── Widget event handlers ─────────────────────────────────────
 
-        let right_col = column![
-            preview_card,
-            Space::new().height(16),
-            control_btn,
-            Space::new().height(8),
-            status_text,
-            error_text,
-            Space::new().height(4),
-            check_cameras_btn,
-        ]
-        .spacing(4)
-        .align_x(Alignment::Center)
-        .width(Length::Fixed(360.0))
-        .padding(Padding::new(20.0));
+    pub(crate) fn refresh_devices(&mut self) {
+        self.status = "Scanning for devices...".to_string();
+        self.error = None;
+        let (tx, rx) = mpsc::channel();
+        self.devices_rx = Some(rx);
+        thread::spawn(move || {
+            let devs = device::list_devices();
+            let _ = tx.send(devs);
+        });
+    }
 
-        container(row![left_col, right_col].spacing(8).align_y(Alignment::Start))
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(|_t: &Theme| container::Style {
-                background: Some(SURFACE.into()),
-                ..Default::default()
-            })
-            .into()
+    pub(crate) fn select_device(&mut self, index: i32) {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if let Some(dev) = self.devices.get(index) {
+            self.selected_device = Some(dev.serial.clone());
+            self.error = None;
+            self.cameras.clear();
+            self.camera_detail.clear();
+            self.camera_combo_dirty = true;
+        }
+    }
+
+    pub(crate) fn list_cameras(&mut self) {
+        let Some(serial) = self.selected_device.clone() else {
+            self.error = Some("Select a device first".to_string());
+            return;
+        };
+        let Some(scrcpy_path) = scrcpy::find_scrcpy(&self.config.scrcpy_path) else {
+            self.error = Some("scrcpy not found. Set path in Settings.".to_string());
+            return;
+        };
+        self.listing_cameras = true;
+        self.camera_combo_dirty = true;
+        let (tx, rx) = mpsc::channel();
+        self.camera_result_rx = Some(rx);
+        let scrcpy_path = scrcpy_path.to_string_lossy().into_owned();
+        thread::spawn(move || {
+            let cams = scrcpy::list_cameras(&scrcpy_path, Some(&serial));
+            let _ = tx.send(cams);
+        });
+    }
+
+    pub(crate) fn select_camera(&mut self, index: i32) {
+        if index < 0 {
+            return;
+        }
+        let index = index as usize;
+        if let Some(cam) = self.cameras.get(index) {
+            self.config.camera_id = cam.id.clone();
+            self.config.camera_facing = match cam.facing.as_str() {
+                "front" => CameraFacing::Front,
+                "external" => CameraFacing::External,
+                _ => CameraFacing::Back,
+            };
+            self.recompute_camera_detail();
+            self.settings_dirty = true;
+        }
+    }
+
+    pub(crate) fn select_facing(&mut self, index: i32) {
+        let facing = match index {
+            0 => CameraFacing::Front,
+            1 => CameraFacing::Back,
+            _ => CameraFacing::External,
+        };
+        self.config.camera_facing = facing.clone();
+        // Also auto-set camera_id if there's a matching camera
+        let facing_str = format!("{facing}").to_lowercase();
+        for cam in &self.cameras {
+            if cam.facing == facing_str {
+                self.config.camera_id = cam.id.clone();
+                break;
+            }
+        }
+        self.settings_dirty = true;
+    }
+
+    pub(crate) fn select_video_source(&mut self, index: i32) {
+        self.config.video_source = match index {
+            0 => VideoSource::Camera,
+            _ => VideoSource::Display,
+        };
+        self.settings_dirty = true;
+    }
+
+    pub(crate) fn select_resolution(&mut self, index: i32) {
+        if index < 0 {
+            return;
+        }
+        let res = Resolution::all()[index as usize];
+        self.config.resolution = res;
+        if res != Resolution::Custom {
+            let (w, h) = res.dimensions();
+            self.config.custom_width = w;
+            self.config.custom_height = h;
+        }
+        self.quick_dirty = true;
+        self.settings_dirty = true;
+    }
+
+    pub(crate) fn select_fps_preset(&mut self, index: i32) {
+        if index < 0 {
+            return;
+        }
+        let fps = FpsPreset::all()[index as usize];
+        self.config.fps_preset = fps;
+        if fps != FpsPreset::Custom {
+            self.config.custom_fps = fps.value();
+        }
+        self.quick_dirty = true;
+        self.settings_dirty = true;
+    }
+
+    pub(crate) fn set_scrcpy_path(&mut self, val: String) {
+        self.config.scrcpy_path = val;
+    }
+
+    pub(crate) fn set_v4l2_device(&mut self, val: String) {
+        self.config.v4l2_device = val;
+    }
+
+    pub(crate) fn set_camera_id(&mut self, val: String) {
+        self.config.camera_id = val;
+    }
+
+    pub(crate) fn set_width(&mut self, val: i32) {
+        self.config.custom_width = val.max(1) as u32;
+    }
+
+    pub(crate) fn set_height(&mut self, val: i32) {
+        self.config.custom_height = val.max(1) as u32;
+    }
+
+    pub(crate) fn set_fps(&mut self, val: i32) {
+        self.config.custom_fps = val.max(1) as u32;
+    }
+
+    pub(crate) fn set_bitrate_i32(&mut self, val: i32) {
+        self.config.bitrate = val.max(1) as u32;
+    }
+
+    pub(crate) fn toggle_autostart(&mut self, val: bool) {
+        self.config.autostart = val;
+        let (tx, rx) = mpsc::channel();
+        self.settings_status_rx = Some(rx);
+        thread::spawn(move || {
+            let report = match crate::set_autostart(val) {
+                Ok(()) => format!("Autostart {}", if val { "enabled" } else { "disabled" }),
+                Err(e) => format!("Autostart failed: {e}"),
+            };
+            let _ = tx.send(report);
+        });
+    }
+
+    pub(crate) fn toggle_auto_activate(&mut self, val: bool) {
+        self.config.auto_activate_on_plug = val;
+        let (tx, rx) = mpsc::channel();
+        self.settings_status_rx = Some(rx);
+        thread::spawn(move || {
+            // udev rules live in /etc — a single pkexec prompt (root)
+            // installs or removes them and the headless unit.
+            let ok = if val {
+                if crate::set_udev_via_pkexec(true) {
+                    crate::install_activate_unit().is_ok()
+                } else {
+                    false
+                }
+            } else if crate::set_udev_via_pkexec(false) {
+                crate::remove_activate_unit().is_ok()
+            } else {
+                false
+            };
+            let report = if ok {
+                format!(
+                    "Auto-activate {} (udev rules)",
+                    if val { "enabled" } else { "disabled" }
+                )
+            } else {
+                "Auto-activate: pkexec failed or was cancelled".to_string()
+            };
+            let _ = tx.send(report);
+        });
+    }
+
+    pub(crate) fn set_screen_off(&mut self, val: bool) {
+        self.config.screen_off = val;
+    }
+
+    pub(crate) fn set_overlay(&mut self, val: bool) {
+        self.config.show_overlay = val;
+    }
+
+    pub(crate) fn set_preview(&mut self, val: bool) {
+        self.config.show_preview = val;
+    }
+
+    pub(crate) fn save_config(&mut self) {
+        match self.config.save() {
+            Ok(()) => self.status = "Configuration saved".to_string(),
+            Err(e) => {
+                self.error = Some(format!("Failed to save config: {e}"));
+                self.status = "Save failed".to_string();
+            }
+        }
+    }
+
+    pub(crate) fn reset_defaults(&mut self) {
+        self.config = Config::default();
+        self.quick_dirty = true;
+        self.settings_dirty = true;
     }
 
     // ─── Stream control ────────────────────────────────────────────
 
-    fn start_stream(&mut self) -> Result<(), String> {
+    pub(crate) fn start_stream(&mut self) {
+        if let Err(e) = self.start_stream_inner() {
+            self.error = Some(e);
+            self.status = "Failed to start".to_string();
+            return;
+        }
+        self.is_streaming = true;
+        self.error = None;
+        self.status = "Streaming...".to_string();
+        if self.config.show_preview {
+            self.start_preview();
+        }
+    }
+
+    fn start_stream_inner(&mut self) -> Result<(), String> {
         if !self.adb_available {
             return Err("ADB not available. Install adb.".into());
         }
@@ -903,151 +483,489 @@ impl App {
         if self.selected_device.is_none() {
             return Err("No device selected.".into());
         }
+        if !v4l2::device_exists(&self.config.v4l2_device) {
+            return Err(format!(
+                "v4l2 device {} not found. Run: sudo modprobe v4l2loopback exclusive_caps=1",
+                self.config.v4l2_device
+            ));
+        }
 
-        let scrcpy_path = scrcpy::find_scrcpy(&self.config.scrcpy_path)
-            .ok_or("scrcpy not found.")?;
-        let args =
-            scrcpy::build_scrcpy_args(&self.config, self.selected_device.as_deref());
+        let scrcpy_path =
+            scrcpy::find_scrcpy(&self.config.scrcpy_path).ok_or("scrcpy not found.")?;
+        let args = scrcpy::build_scrcpy_args(&self.config, self.selected_device.as_deref());
 
-        let child = std::process::Command::new(&scrcpy_path)
+        // stdout/stderr are deliberately null: nothing reads the pipes, and
+        // an unread pipe can block scrcpy once the buffer fills.
+        let mut child = std::process::Command::new(&scrcpy_path)
             .args(&args)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .spawn()
             .map_err(|e| format!("Failed to launch scrcpy: {e}"))?;
 
-        self.scrcpy_pid = Some(child.id());
-        std::mem::forget(child);
+        self.scrcpy_child_id = Some(child.id());
+        let (tx, rx) = mpsc::channel();
+        self.stream_watch_rx = Some(rx);
+        // Reap the child off the UI thread and report why it exited.
+        thread::spawn(move || {
+            let reason = match child.wait() {
+                Ok(status) if status.success() => "stream ended".to_string(),
+                Ok(status) => {
+                    if let Some(code) = status.code() {
+                        if code == 2 {
+                            "device disconnected".to_string()
+                        } else {
+                            format!("scrcpy exited with code {code}")
+                        }
+                    } else {
+                        "scrcpy terminated by signal".to_string()
+                    }
+                }
+                Err(e) => format!("failed to wait for scrcpy: {e}"),
+            };
+            let _ = tx.send(reason);
+        });
         Ok(())
     }
 
-    fn stop_stream(&mut self) {
-        if let Some(pid) = self.scrcpy_pid.take() {
+    pub(crate) fn stop_stream(&mut self) {
+        if let Some(pid) = self.scrcpy_child_id.take() {
             let _ = std::process::Command::new("kill")
                 .arg("-TERM")
                 .arg(format!("{pid}"))
                 .output();
         }
+        self.stream_watch_rx = None;
+        self.is_streaming = false;
+        self.stop_preview();
+        self.status = "Stopped".to_string();
+    }
+
+    pub(crate) fn shutdown(&mut self) {
+        self.stop_stream();
+        self.stop_preview();
     }
 
     fn start_preview(&mut self) {
-        let preview = Preview::new(
+        let mut preview = Preview::new(
             self.config.v4l2_device.clone(),
             self.config.effective_width(),
             self.config.effective_height(),
         );
         preview.start();
         self.preview = Some(preview);
+        self.preview_frames = 0;
+        self.preview_fps = 0;
+        self.preview_tick_count = 0;
     }
 
     fn stop_preview(&mut self) {
-        if let Some(ref p) = self.preview {
+        if let Some(ref mut p) = self.preview {
             p.stop();
         }
         self.preview = None;
-        self.preview_image = None;
     }
 }
 
-// ─── Helper widgets ──────────────────────────────────────────────────
+// ─── Widget handles + construction ───────────────────────────────────
 
-fn card(content: impl Into<Element<'static, Message>>) -> Element<'static, Message> {
-    container(content.into())
-        .padding(14)
-        .style(|_t: &Theme| container::Style {
-            background: Some(CARD_BG.into()),
-            border: iced::Border {
-                color: BORDER,
-                width: 1.0,
-                radius: 10.0.into(),
-            },
-            ..Default::default()
-        })
-        .into()
+/// Widget handles the periodic tick needs to reconcile with state. All of
+/// them are owned by the UI thread; clones are captured by event handlers.
+pub(crate) struct MainHandles {
+    suppress: Rc<Cell<bool>>,
+    device_combo: Combobox,
+    device_info_label: Label,
+    camera_combo: Combobox,
+    detect_btn: Button,
+    camera_detail_label: Label,
+    camera_group: Group,
+    display_group: Group,
+    display_label: Label,
+    res_combo: Combobox,
+    fps_combo: Combobox,
+    preview_label: Label,
+    start_btn: Button,
+    status_label: Label,
+    error_label: Label,
 }
 
-fn icon_button(emoji: &str, msg: Message) -> Element<'_, Message> {
-    button(text(emoji).size(14).style(|_t| text::Style {
-        color: Some(TEXT_SECONDARY),
-        ..Default::default()
-    }))
-    .on_press(msg)
-    .style(|_t: &Theme, _s| button::Style {
-        background: Some(CARD_BG.into()),
-        border: iced::Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..Default::default()
-    })
-    .padding(6)
-    .into()
+pub(crate) fn build(ui: &UI, app: &Rc<RefCell<App>>) -> (Control, MainHandles) {
+    let suppress = Rc::new(Cell::new(true));
+
+    let mut page = VerticalBox::new();
+    page.set_padded(true);
+
+    // ── Device group ──
+    let mut device_combo = Combobox::new();
+    let mut refresh_btn = Button::new("🔄 Refresh");
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        device_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_device(index);
+        });
+    }
+    {
+        let app = app.clone();
+        refresh_btn.on_clicked(move |_| {
+            app.borrow_mut().refresh_devices();
+        });
+    }
+    let device_info_label = Label::new("");
+    let mut device_box = VerticalBox::new();
+    device_box.set_padded(true);
+    {
+        let mut row = HorizontalBox::new();
+        row.set_padded(true);
+        row.append(device_combo.clone(), LayoutStrategy::Stretchy);
+        row.append(refresh_btn, LayoutStrategy::Compact);
+        device_box.append(row, LayoutStrategy::Compact);
+    }
+    device_box.append(device_info_label.clone(), LayoutStrategy::Compact);
+    let mut device_group = Group::new("📱 Device");
+    device_group.set_child(device_box);
+    page.append(device_group.clone(), LayoutStrategy::Compact);
+
+    // ── Camera / Display group ──
+    let mut camera_combo = Combobox::new();
+    let mut detect_btn = Button::new("🔍 Detect Cameras");
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        camera_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            let mut guard = app.borrow_mut();
+            if guard.cameras.is_empty() {
+                guard.select_facing(index);
+            } else {
+                guard.select_camera(index);
+            }
+        });
+    }
+    {
+        let app = app.clone();
+        detect_btn.on_clicked(move |_| {
+            app.borrow_mut().list_cameras();
+        });
+    }
+    let camera_detail_label = Label::new("");
+    let mut camera_box = VerticalBox::new();
+    camera_box.set_padded(true);
+    {
+        let mut row = HorizontalBox::new();
+        row.set_padded(true);
+        row.append(camera_combo.clone(), LayoutStrategy::Stretchy);
+        row.append(detect_btn.clone(), LayoutStrategy::Compact);
+        camera_box.append(row, LayoutStrategy::Compact);
+    }
+    camera_box.append(camera_detail_label.clone(), LayoutStrategy::Compact);
+    let mut camera_group = Group::new("📷 Camera");
+    camera_group.set_child(camera_box);
+
+    let display_label = Label::new("");
+    let mut display_group = Group::new("🖥 Display");
+    display_group.set_child(display_label.clone());
+
+    page.append(camera_group.clone(), LayoutStrategy::Compact);
+    page.append(display_group.clone(), LayoutStrategy::Compact);
+
+    // ── Quick settings group ──
+    let mut res_combo = Combobox::new();
+    let mut fps_combo = Combobox::new();
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        res_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_resolution(index);
+        });
+    }
+    {
+        let app = app.clone();
+        let suppress = suppress.clone();
+        fps_combo.on_selected(ui, move |index| {
+            if suppress.get() {
+                return;
+            }
+            app.borrow_mut().select_fps_preset(index);
+        });
+    }
+    let mut quick_box = VerticalBox::new();
+    quick_box.set_padded(true);
+    {
+        let mut row = HorizontalBox::new();
+        row.set_padded(true);
+        let l = Label::new("Resolution:");
+        row.append(l, LayoutStrategy::Compact);
+        row.append(res_combo.clone(), LayoutStrategy::Stretchy);
+        quick_box.append(row, LayoutStrategy::Compact);
+    }
+    {
+        let mut row = HorizontalBox::new();
+        row.set_padded(true);
+        let l = Label::new("Frame Rate:");
+        row.append(l, LayoutStrategy::Compact);
+        row.append(fps_combo.clone(), LayoutStrategy::Stretchy);
+        quick_box.append(row, LayoutStrategy::Compact);
+    }
+    let mut quick_group = Group::new("⚙ Quick Settings");
+    quick_group.set_child(quick_box);
+    page.append(quick_group.clone(), LayoutStrategy::Compact);
+
+    // ── Preview group ──
+    let preview_label = Label::new("");
+    let mut preview_group = Group::new("👁 Preview");
+    preview_group.set_child(preview_label.clone());
+    page.append(preview_group.clone(), LayoutStrategy::Compact);
+
+    // ── Control section ──
+    let mut start_btn = Button::new("▶ Start Streaming");
+    {
+        let app = app.clone();
+        start_btn.on_clicked(move |_| {
+            let mut guard = app.borrow_mut();
+            if guard.is_streaming {
+                guard.stop_stream();
+            } else {
+                guard.start_stream();
+            }
+        });
+    }
+    let status_label = Label::new("");
+    let error_label = Label::new("");
+    let mut ctrl_section = VerticalBox::new();
+    ctrl_section.set_padded(true);
+    ctrl_section.append(start_btn.clone(), LayoutStrategy::Compact);
+    ctrl_section.append(status_label.clone(), LayoutStrategy::Compact);
+    ctrl_section.append(error_label.clone(), LayoutStrategy::Compact);
+    page.append(ctrl_section, LayoutStrategy::Compact);
+
+    let handles = MainHandles {
+        suppress: suppress.clone(),
+        device_combo,
+        device_info_label,
+        camera_combo,
+        detect_btn,
+        camera_detail_label,
+        camera_group,
+        display_group,
+        display_label,
+        res_combo,
+        fps_combo,
+        preview_label,
+        start_btn,
+        status_label,
+        error_label,
+    };
+
+    (page.into(), handles)
 }
 
-fn status_chip(label: &str, ok: bool) -> Element<'static, Message> {
-    let color = if ok { SUCCESS } else { TEXT_MUTED };
-    let symbol = if ok { "●" } else { "○" };
-    text(format!("{symbol} {label}"))
-        .size(11)
-        .style(move |_t| text::Style { color: Some(color), ..Default::default() })
-        .into()
-}
-
-/// Render a detail row for the selected camera showing FOV, resolution, zoom support.
-fn camera_detail_row(cam: &crate::core::scrcpy::CameraInfo) -> Element<'static, Message> {
-    let mut specs: Vec<String> = Vec::new();
-    if let Some(fov) = cam.fov_degrees {
-        specs.push(format!("FOV {:.0}°", fov));
-    }
-    if let Some(res) = &cam.resolution {
-        specs.push(res.clone());
-    }
-    if cam.supports_zoom {
-        specs.push("zoom supported".to_string());
-    }
-
-    let spec_text = if specs.is_empty() {
-        "  No additional info".to_string()
+/// Reconcile the main-page widgets with application state. Runs ~10 Hz.
+pub(crate) fn sync_ui(app: &App, h: &mut MainHandles) {
+    // Source-dependent visibility
+    if app.config.video_source == VideoSource::Camera {
+        h.camera_group.show();
+        h.display_group.hide();
     } else {
-        format!("  {}", specs.join(" · "))
-    };
+        h.camera_group.hide();
+        h.display_group.show();
+    }
 
-    let lens_color = match cam.lens {
-        crate::core::scrcpy::LensType::Front => TEXT_SECONDARY,
-        crate::core::scrcpy::LensType::Wide => SUCCESS,
-        crate::core::scrcpy::LensType::UltraWide => ACCENT,
-        crate::core::scrcpy::LensType::Telephoto => WARNING,
-        crate::core::scrcpy::LensType::External => DANGER,
-        crate::core::scrcpy::LensType::Other(_) => TEXT_SECONDARY,
-    };
+    // Device combo
+    if app.device_combo_dirty {
+        let labels: Vec<String> = app.devices.iter().map(device::device_label).collect();
+        let selected = match app.selected_device.as_ref() {
+            Some(sel) => app
+                .devices
+                .iter()
+                .position(|d| &d.serial == sel)
+                .unwrap_or(0),
+            None => 0,
+        };
+        let selected = if labels.is_empty() {
+            -1
+        } else {
+            selected as i32
+        };
+        rebuild_combobox(&mut h.device_combo, &labels, selected, &h.suppress);
+    }
 
-    container(
-        column![
-            row![
-                text(format!("{} {}", cam.lens.icon(), cam.lens.display_name()))
-                    .size(12)
-                    .style(move |_t| text::Style { color: Some(lens_color), ..Default::default() }),
-                Space::new().width(8),
-                text(format!("ID: {}", cam.id))
-                    .size(11)
-                    .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() }),
-            ],
-            text(spec_text)
-                .size(11)
-                .style(|_t| text::Style { color: Some(TEXT_MUTED), ..Default::default() }),
-        ]
-        .spacing(2),
-    )
-    .padding(8)
-    .style(|_t: &Theme| container::Style {
-        background: Some(SIDEBAR_BG.into()),
-        border: iced::Border {
-            color: BORDER,
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        ..Default::default()
-    })
-    .into()
+    // Camera combo: camera picker when detected, facing picker otherwise
+    if app.camera_combo_dirty {
+        let (labels, selected): (Vec<String>, i32) = if app.cameras.is_empty() {
+            let labels = ["Front", "Back", "External"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            let idx = match app.config.camera_facing {
+                CameraFacing::Front => 0,
+                CameraFacing::Back => 1,
+                CameraFacing::External => 2,
+            };
+            (labels, idx)
+        } else {
+            let labels: Vec<String> = app.cameras.iter().map(|c| c.picker_label()).collect();
+            let idx = app
+                .cameras
+                .iter()
+                .position(|c| c.id == app.config.camera_id)
+                .unwrap_or(0);
+            (labels, idx as i32)
+        };
+        rebuild_combobox(&mut h.camera_combo, &labels, selected, &h.suppress);
+    }
+
+    // Quick settings combos
+    if app.quick_dirty {
+        let res_labels: Vec<String> = Resolution::all().iter().map(|r| r.to_string()).collect();
+        let res_idx = Resolution::all()
+            .iter()
+            .position(|r| *r == app.config.resolution)
+            .unwrap_or(0) as i32;
+        rebuild_combobox(&mut h.res_combo, &res_labels, res_idx, &h.suppress);
+
+        let fps_labels: Vec<String> = FpsPreset::all().iter().map(|f| f.to_string()).collect();
+        let fps_idx = FpsPreset::all()
+            .iter()
+            .position(|f| *f == app.config.fps_preset)
+            .unwrap_or(0) as i32;
+        rebuild_combobox(&mut h.fps_combo, &fps_labels, fps_idx, &h.suppress);
+    }
+
+    // Selected-device info
+    let info = match app.selected_device.as_ref() {
+        Some(sel) => app
+            .devices
+            .iter()
+            .find(|d| &d.serial == sel)
+            .map(|d| {
+                if d.screen_resolution.is_empty() {
+                    format!("Android {}", d.android_version)
+                } else {
+                    format!("{} · Android {}", d.screen_resolution, d.android_version)
+                }
+            })
+            .unwrap_or_else(|| "No devices connected".to_string()),
+        None => {
+            if app.devices.is_empty() {
+                "No devices connected".to_string()
+            } else {
+                "Select a device above".to_string()
+            }
+        }
+    };
+    h.device_info_label.set_text(&info);
+
+    // Display info
+    let display = match app.selected_device.as_ref() {
+        Some(sel) => app
+            .devices
+            .iter()
+            .find(|d| &d.serial == sel)
+            .map(|d| {
+                if d.screen_resolution.is_empty() {
+                    "Screen: auto-detected".to_string()
+                } else {
+                    format!("Screen: {}", d.screen_resolution)
+                }
+            })
+            .unwrap_or_default(),
+        None => "Select a device first".to_string(),
+    };
+    h.display_label.set_text(&display);
+
+    // Camera detail + detect button state
+    h.camera_detail_label
+        .set_text(if app.camera_detail.is_empty() {
+            "Connect a phone and click Detect to auto-detect wide/tele/ultra-wide lenses"
+        } else {
+            &app.camera_detail
+        });
+    let can_detect = !app.listing_cameras && app.selected_device.is_some();
+    if can_detect {
+        h.detect_btn.enable();
+    } else {
+        h.detect_btn.disable();
+    }
+
+    // Preview status
+    let preview_text = if app.config.show_preview {
+        if app.is_streaming {
+            let w = app.config.effective_width();
+            let hgt = app.config.effective_height();
+            format!(
+                "Preview: {w}×{hgt} · {} fps · {} frames",
+                app.preview_fps, app.preview_frames
+            )
+        } else if !app.ffmpeg_available {
+            "⚠ ffmpeg required for preview".to_string()
+        } else {
+            "Preview will be captured while streaming".to_string()
+        }
+    } else {
+        "Enable in Settings → Show live preview".to_string()
+    };
+    h.preview_label.set_text(&preview_text);
+
+    // Start/stop button
+    let can_start = app.adb_available
+        && app.v4l2_available
+        && app.scrcpy_available
+        && app.selected_device.is_some();
+    if app.is_streaming {
+        h.start_btn.set_text("■ Stop Streaming");
+        h.start_btn.enable();
+    } else {
+        h.start_btn.set_text("▶ Start Streaming");
+        if can_start {
+            h.start_btn.enable();
+        } else {
+            h.start_btn.disable();
+        }
+    }
+
+    // Status + error
+    let mut status = app.status.clone();
+    if app.is_streaming {
+        status = format!("✅ {status}");
+    }
+    h.status_label.set_text(&status);
+    if let Some(ref err) = app.error {
+        h.error_label.set_text(&format!("❌ {err}"));
+    } else {
+        h.error_label.set_text("");
+    }
+}
+
+/// Replace the contents of a combobox without firing its callback while
+/// items are being rebuilt.
+pub(crate) fn rebuild_combobox(
+    combo: &mut Combobox,
+    items: &[String],
+    selected: i32,
+    suppress: &Rc<Cell<bool>>,
+) {
+    suppress.set(true);
+    combo.clear();
+    for item in items {
+        combo.append(item);
+    }
+    if !items.is_empty() {
+        combo.set_selected(selected);
+    }
+    suppress.set(false);
+}
+
+/// Keep the settings page's widgets in sync with state.
+pub(crate) fn sync_all(app: &App, h: &mut MainHandles, s: &mut SettingsHandles) {
+    sync_ui(app, h);
+    sync_settings(app, s);
 }

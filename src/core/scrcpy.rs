@@ -1,6 +1,4 @@
 use std::path::PathBuf;
-use std::process::Stdio;
-use tokio::process::Command as TokioCommand;
 
 /// Build scrcpy command-line arguments from configuration.
 pub fn build_scrcpy_args(
@@ -38,9 +36,10 @@ pub fn build_scrcpy_args(
     } else {
         args.push("--max-fps".to_string());
         args.push(format!("{}", config.effective_fps()));
-        if config.screen_off {
-            args.push("--turn-screen-off".to_string());
-        }
+    }
+
+    if config.screen_off {
+        args.push("--turn-screen-off".to_string());
     }
 
     let max_size = config.effective_width().max(config.effective_height());
@@ -57,9 +56,14 @@ pub fn build_scrcpy_args(
         args.push("--no-video-playback".to_string());
     }
 
+    if config.show_overlay {
+        args.push("--show-touches".to_string());
+    }
+
     if let Some((x, y, w, h)) = config.crop {
         args.push("--crop".to_string());
-        args.push(format!("{x}:{y}:{w}:{h}"));
+        // scrcpy v2.0+ crop syntax: width:height:x:y
+        args.push(format!("{w}:{h}:{x}:{y}"));
     }
 
     args
@@ -73,27 +77,15 @@ pub fn find_scrcpy(custom_path: &str) -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(output) = std::process::Command::new("which").arg("scrcpy").output() {
-        if output.status.success() {
-            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !path.is_empty() {
-                return Some(PathBuf::from(path));
-            }
+    if let Ok(output) = std::process::Command::new("which").arg("scrcpy").output()
+        && output.status.success()
+    {
+        let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        if !path.is_empty() {
+            return Some(PathBuf::from(path));
         }
     }
     None
-}
-
-/// Launch scrcpy as a child process for the given config and device.
-pub fn launch_scrcpy(
-    scrcpy_path: &PathBuf,
-    args: Vec<String>,
-) -> std::io::Result<tokio::process::Child> {
-    let mut cmd = TokioCommand::new(scrcpy_path);
-    cmd.args(&args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    cmd.spawn()
 }
 
 /// Lens / camera type classification based on FOV and description.
@@ -201,7 +193,7 @@ fn classify_camera(description: &str, facing: &str, fov: Option<f64>) -> LensTyp
     let is_ultra = lower.contains("ultra")
         || lower.contains("wide")
         || lower.contains("fisheye")
-        || lower.contains("macro");  // sometimes grouped with UW
+        || lower.contains("macro"); // sometimes grouped with UW
 
     // FOV-based classification for back cameras
     if let Some(fov) = fov {
@@ -251,13 +243,13 @@ fn build_display_name(facing: &str, lens: &LensType, description: &str) -> Strin
     } else {
         lens.display_name()
     };
-    
+
     format!("{facing_cap} Camera ({qualifier})")
 }
 
 /// List all cameras via `scrcpy --list-cameras -s <serial>`.
-pub fn list_cameras(serial: Option<&str>) -> Vec<CameraInfo> {
-    let mut cmd = std::process::Command::new("scrcpy");
+pub fn list_cameras(scrcpy_path: &str, serial: Option<&str>) -> Vec<CameraInfo> {
+    let mut cmd = std::process::Command::new(scrcpy_path);
     cmd.arg("--list-cameras");
     if let Some(s) = serial {
         cmd.args(["-s", s]);
@@ -361,10 +353,11 @@ fn extract_fov(text: &str) -> Option<f64> {
             .skip_while(|c| !c.is_ascii_digit() && *c != '-' && *c != '.')
             .take_while(|c| c.is_ascii_digit() || *c == '.')
             .collect();
-        if let Ok(v) = num_str.parse::<f64>() {
-            if v > 0.0 && v < 360.0 {
-                return Some(v);
-            }
+        if let Ok(v) = num_str.parse::<f64>()
+            && v > 0.0
+            && v < 360.0
+        {
+            return Some(v);
         }
     }
     None
@@ -375,13 +368,15 @@ fn extract_resolution(text: &str) -> Option<String> {
     // Look for WxH pattern
     for word in text.split(|c: char| !c.is_ascii_digit() && c != 'x' && c != ' ') {
         let w: Vec<&str> = word.split('x').collect();
-        if w.len() == 2 {
-            if let (Ok(width), Ok(height)) = (w[0].trim().parse::<u32>(), w[1].trim().parse::<u32>())
-            {
-                if width >= 320 && height >= 240 && width <= 16000 && height <= 16000 {
-                    return Some(format!("{width}x{height}"));
-                }
-            }
+        if w.len() == 2
+            && let (Ok(width), Ok(height)) =
+                (w[0].trim().parse::<u32>(), w[1].trim().parse::<u32>())
+            && width >= 320
+            && height >= 240
+            && width <= 16000
+            && height <= 16000
+        {
+            return Some(format!("{width}x{height}"));
         }
     }
     None
@@ -390,57 +385,53 @@ fn extract_resolution(text: &str) -> Option<String> {
 /// List supported capture sizes per camera via `scrcpy --list-camera-sizes -s <serial>`.
 /// Returns a map of camera_id → vec of (width, height) capture sizes.
 pub fn list_camera_sizes(
+    scrcpy_path: &str,
     serial: Option<&str>,
 ) -> std::collections::HashMap<String, Vec<(u32, u32)>> {
-    let mut cmd = std::process::Command::new("scrcpy");
+    let mut cmd = std::process::Command::new(scrcpy_path);
     cmd.arg("--list-camera-sizes");
     if let Some(s) = serial {
         cmd.args(["-s", s]);
     }
 
     let mut result = std::collections::HashMap::new();
-    match cmd.output() {
-        Ok(output) => {
-            let text = String::from_utf8_lossy(&output.stdout).to_string()
-                + &String::from_utf8_lossy(&output.stderr);
-            // Typical output:
-            // Camera 0: 1920x1080, 1280x720, 640x480
-            // Camera 1: 1280x720, 640x480
-            for line in text.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with("WARN") || trimmed.starts_with("ERROR")
-                {
+    if let Ok(output) = cmd.output() {
+        let text = String::from_utf8_lossy(&output.stdout).to_string()
+            + &String::from_utf8_lossy(&output.stderr);
+        // Typical output:
+        // Camera 0: 1920x1080, 1280x720, 640x480
+        // Camera 1: 1280x720, 640x480
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("WARN") || trimmed.starts_with("ERROR") {
+                continue;
+            }
+            if let Some(colon_pos) = trimmed.find(':') {
+                let id_part = &trimmed[..colon_pos].trim();
+                let sizes_part = &trimmed[colon_pos + 1..].trim();
+                let id = if let Some(num) = id_part.strip_prefix("Camera ") {
+                    num.trim().to_string()
+                } else {
                     continue;
-                }
-                if let Some(colon_pos) = trimmed.find(':') {
-                    let id_part = &trimmed[..colon_pos].trim();
-                    let sizes_part = &trimmed[colon_pos + 1..].trim();
-                    let id = if let Some(num) = id_part.strip_prefix("Camera ") {
-                        num.trim().to_string()
-                    } else {
-                        continue;
-                    };
-                    let sizes: Vec<(u32, u32)> = sizes_part
-                        .split(',')
-                        .filter_map(|s| {
-                            let parts: Vec<&str> = s.trim().split('x').collect();
-                            if parts.len() == 2 {
-                                if let (Ok(w), Ok(h)) =
-                                    (parts[0].parse::<u32>(), parts[1].parse::<u32>())
-                                {
-                                    return Some((w, h));
-                                }
-                            }
-                            None
-                        })
-                        .collect();
-                    if !sizes.is_empty() {
-                        result.insert(id, sizes);
-                    }
+                };
+                let sizes: Vec<(u32, u32)> = sizes_part
+                    .split(',')
+                    .filter_map(|s| {
+                        let parts: Vec<&str> = s.trim().split('x').collect();
+                        if parts.len() == 2
+                            && let (Ok(w), Ok(h)) =
+                                (parts[0].parse::<u32>(), parts[1].parse::<u32>())
+                        {
+                            return Some((w, h));
+                        }
+                        None
+                    })
+                    .collect();
+                if !sizes.is_empty() {
+                    result.insert(id, sizes);
                 }
             }
         }
-        _ => {}
     }
     result
 }
@@ -496,19 +487,43 @@ Camera 3: back camera, FOV 23.0°, 4000x3000
 
     #[test]
     fn test_extract_resolution() {
-        assert_eq!(extract_resolution("1920x1080, FOV 62°"), Some("1920x1080".to_string()));
+        assert_eq!(
+            extract_resolution("1920x1080, FOV 62°"),
+            Some("1920x1080".to_string())
+        );
         assert_eq!(extract_resolution("FOV 62°"), None);
     }
 
     #[test]
     fn test_classify_camera() {
-        assert!(matches!(classify_camera("back camera", "back", Some(62.0)), LensType::Wide));
-        assert!(matches!(classify_camera("back camera", "back", Some(120.0)), LensType::UltraWide));
-        assert!(matches!(classify_camera("back camera", "back", Some(23.0)), LensType::Telephoto));
-        assert!(matches!(classify_camera("front camera", "front", None), LensType::Front));
-        assert!(matches!(classify_camera("ultrawide camera", "back", None), LensType::UltraWide));
-        assert!(matches!(classify_camera("telephoto camera", "back", None), LensType::Telephoto));
-        assert!(matches!(classify_camera("external cam", "external", None), LensType::External));
+        assert!(matches!(
+            classify_camera("back camera", "back", Some(62.0)),
+            LensType::Wide
+        ));
+        assert!(matches!(
+            classify_camera("back camera", "back", Some(120.0)),
+            LensType::UltraWide
+        ));
+        assert!(matches!(
+            classify_camera("back camera", "back", Some(23.0)),
+            LensType::Telephoto
+        ));
+        assert!(matches!(
+            classify_camera("front camera", "front", None),
+            LensType::Front
+        ));
+        assert!(matches!(
+            classify_camera("ultrawide camera", "back", None),
+            LensType::UltraWide
+        ));
+        assert!(matches!(
+            classify_camera("telephoto camera", "back", None),
+            LensType::Telephoto
+        ));
+        assert!(matches!(
+            classify_camera("external cam", "external", None),
+            LensType::External
+        ));
     }
 
     #[test]
@@ -522,6 +537,43 @@ Camera 3: back camera, FOV 23.0°, 4000x3000
             resolution: Some("1920x1080".to_string()),
             supports_zoom: true,
         };
-        assert_eq!(cam.picker_label(), "📷 Back Camera (Wide) — 1920x1080 (62°) 🔍");
+        assert_eq!(
+            cam.picker_label(),
+            "📷 Back Camera (Wide) — 1920x1080 (62°) 🔍"
+        );
+    }
+
+    #[test]
+    fn test_crop_order_is_width_height_x_y() {
+        let mut config = super::super::config::Config::default();
+        config.crop = Some((10, 20, 640, 480));
+        let args = build_scrcpy_args(&config, None);
+        let crop_idx = args.iter().position(|a| a == "--crop").unwrap();
+        assert_eq!(args[crop_idx + 1], "640:480:10:20");
+    }
+
+    #[test]
+    fn test_turn_screen_off_in_camera_mode() {
+        let mut config = super::super::config::Config::default();
+        config.video_source = super::super::config::VideoSource::Camera;
+        config.screen_off = true;
+        let args = build_scrcpy_args(&config, None);
+        assert!(args.iter().any(|a| a == "--turn-screen-off"));
+    }
+
+    #[test]
+    fn test_screen_off_respects_toggle() {
+        let mut config = super::super::config::Config::default();
+        config.screen_off = false;
+        let args = build_scrcpy_args(&config, None);
+        assert!(!args.iter().any(|a| a == "--turn-screen-off"));
+    }
+
+    #[test]
+    fn test_overlay_flag() {
+        let mut config = super::super::config::Config::default();
+        config.show_overlay = true;
+        let args = build_scrcpy_args(&config, None);
+        assert!(args.iter().any(|a| a == "--show-touches"));
     }
 }

@@ -7,12 +7,17 @@ description = "Turn your Android phone into a webcam using scrcpy + v4l2loopback
 license = "MIT"
 
 [dependencies]
-iced = { version = "0.14", features = ["tokio", "image"] }
-tokio = { version = "1", features = ["full"] }
+libui = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-image = "0.25"
 dirs = "6"
+
+# The crates.io libui-ffi 0.4.0 pins bindgen ^0.66, which produces opaque
+# FFI structs against clang 22 (libclang). We vendor both crates and bump
+# the bindgen build-dependency to ^0.72, which handles modern clang.
+[patch.crates-io]
+libui = { path = "vendor/libui" }
+libui-ffi = { path = "vendor/libui-ffi" }
 
 [profile.release]
 opt-level = 3

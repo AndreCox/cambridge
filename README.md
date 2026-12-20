@@ -14,6 +14,18 @@ CamBridge turns your Android phone into a virtual webcam using scrcpy and v4l2lo
     sudo dnf install adb scrcpy kmod-v4l2loopback
     sudo modprobe v4l2loopback exclusive_caps=1 card_label="CamBridge"
 
+## Building from Source
+
+Requires Rust 1.85+ (edition 2024), plus build tools and GTK3 headers:
+
+    sudo dnf install cmake gcc gtk3-devel
+    cargo build --release
+
+The libui GUI bindings are vendored under `vendor/` (patched for modern
+bindgen/clang compatibility), so a fresh clone builds with plain `cargo build`
+— no extra setup. The first build compiles the vendored libui-ng C library and
+takes a few minutes.
+
 ## Auto-Start
 
     cambridge --install-service   # systemd user service

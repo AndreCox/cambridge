@@ -26,14 +26,10 @@ impl AdbDevice {
         }
         // fallback based on model heuristics
         let lower = self.model.to_lowercase();
-        if lower.contains("pixel 8")
-            || lower.contains("galaxy s24")
-            || lower.contains("oneplus 12")
+        if lower.contains("pixel 8") || lower.contains("galaxy s24") || lower.contains("oneplus 12")
         {
             2400
-        } else if lower.contains("pixel")
-            || lower.contains("galaxy s")
-            || lower.contains("oneplus")
+        } else if lower.contains("pixel") || lower.contains("galaxy s") || lower.contains("oneplus")
         {
             2000
         } else {
@@ -44,7 +40,13 @@ impl AdbDevice {
     fn detect_details(&mut self) {
         // Android version
         if let Ok(out) = Command::new("adb")
-            .args(["-s", &self.serial, "shell", "getprop", "ro.build.version.release"])
+            .args([
+                "-s",
+                &self.serial,
+                "shell",
+                "getprop",
+                "ro.build.version.release",
+            ])
             .output()
         {
             self.android_version = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -57,11 +59,7 @@ impl AdbDevice {
         {
             let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
             // Output: "Physical size: 1080x2400"
-            self.screen_resolution = text
-                .split(": ")
-                .nth(1)
-                .unwrap_or("")
-                .to_string();
+            self.screen_resolution = text.split(": ").nth(1).unwrap_or("").to_string();
         }
 
         // Detect supported FPS from dumpsys display (best-effort)
@@ -101,10 +99,10 @@ fn detect_fps_modes(dumpsys_output: &str) -> Vec<u32> {
 fn parse_resolution(text: &str) -> Option<(u32, u32)> {
     // "1080x2400"
     let parts: Vec<&str> = text.split('x').collect();
-    if parts.len() == 2 {
-        if let (Ok(w), Ok(h)) = (parts[0].parse(), parts[1].parse()) {
-            return Some((w, h));
-        }
+    if parts.len() == 2
+        && let (Ok(w), Ok(h)) = (parts[0].parse(), parts[1].parse())
+    {
+        return Some((w, h));
     }
     None
 }
@@ -198,8 +196,24 @@ pub fn device_label(device: &AdbDevice) -> String {
 }
 
 #[cfg(test)]
-fn _test_resolution_parsing() {
-    assert_eq!(parse_resolution("1080x2400"), Some((1080, 2400)));
-    assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
-    assert_eq!(parse_resolution("garbage"), None);
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_resolution_parsing() {
+        assert_eq!(parse_resolution("1080x2400"), Some((1080, 2400)));
+        assert_eq!(parse_resolution("1280x720"), Some((1280, 720)));
+        assert_eq!(parse_resolution("garbage"), None);
+    }
+
+    #[test]
+    fn test_fps_mode_detection() {
+        let out = "mSupportedModes: modeId: 0, width: 1080, height: 2400, fps: 60.0\n\
+                   mPeakRefreshRate: 120.0\n\
+                   nothing useful here";
+        let fps = detect_fps_modes(out);
+        assert!(fps.contains(&60));
+        assert!(fps.contains(&120));
+        assert!(fps.len() == 2);
+    }
 }

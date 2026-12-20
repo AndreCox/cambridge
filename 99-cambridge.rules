@@ -3,9 +3,9 @@
 #
 # Install: sudo cp 99-cambridge.rules /etc/udev/rules.d/
 # Reload:  sudo udevadm control --reload-rules
+#
+# Starts the systemd user unit (cambridge-activate.service) for the
+# logged-in user when an ADB device appears. Requires systemd >= 243.
 
-# Match any Android device with ADB interface
-SUBSYSTEM=="usb", ATTR{idVendor}=="18d1", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_WANTS}="cambridge.service"
-
-# Generic ADB device match (fallback)
-SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", ACTION=="add", RUN+="/usr/bin/su $env{USER} -c 'cambridge --auto-activate'"
+# Generic ADB device interface match
+SUBSYSTEM=="usb", ATTR{bInterfaceClass}=="ff", ATTR{bInterfaceSubClass}=="42", ATTR{bInterfaceProtocol}=="01", ACTION=="add", TAG+="systemd", ENV{SYSTEMD_USER_WANTS}="cambridge-activate.service"
